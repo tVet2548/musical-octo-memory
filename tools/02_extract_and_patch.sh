@@ -40,6 +40,10 @@ find -P "$root" -xdev -type d \( -name '*.dSYM' \
     -o -path "$root/private/var/mobile/Library/Caches/com.apple.SoftwareUpdate" \
     \) -prune -exec rm -rf -- {} +
 
+mkdir -p build/artifacts
+python3 tools/wallpaper_catalog.py "$root" --prune > "$stage/wallpapers.json"
+cp "$stage/wallpapers.json" build/artifacts/wallpapers.json
+
 # GPU compatibility is applied at APK build and driver selection, not to
 # the IPSW. Keep the Data volume inside the guest as ikernel expects.
 mv -T "$stage/disks" build/disks

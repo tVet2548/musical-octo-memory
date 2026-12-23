@@ -18,6 +18,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: 2
 jobs:
   build-and-patch:
+    needs: arm64-spoof-test-and-pack
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -45,7 +46,9 @@ jobs:
         env:
           DROP_IPSW_AFTER_INSTALL: '1'
         run: tools/ci.sh prepare
-      - name: Boot iOS with source-built ikernel and capture SpringBoard
+      - name: Verify iOS boot, touch, and test-only full battery
+        env:
+          IDROID_SMOKE_BATTERY_100: '1'
         run: tools/03_headless_smoke_test.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -54,6 +57,7 @@ jobs:
           path: |
             build/artifacts/screenshots/*.png
             build/artifacts/*.log
+            build/artifacts/wallpapers.json
           if-no-files-found: warn
       - name: Package post-boot volumes and check part hashes
         run: tools/ci.sh pack
@@ -87,7 +91,10 @@ jobs:
         with: {name: android-cpu, path: release}
       - uses: actions/download-artifact@v7
         with: {name: volumes, path: release}
-      - run: sha256sum -c SHA256SUMS.txt
+      - name: Recheck bundle and APK before uploading the private draft
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          unzip -t idroid.apk
         working-directory: release
       - uses: softprops/action-gh-release@v2
         with:

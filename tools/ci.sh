@@ -38,6 +38,9 @@ case ${1:-} in
             cmp "build/rootfs/$file" "$stage/rootfs/$file"
         done
         echo 'Real prewarm bundle verified and extracted; restored launchd, SystemVersion and IconState match.'
+        python3 tools/wallpaper_catalog.py "$stage/rootfs" > "$stage/wallpapers.json"
+        cmp build/artifacts/wallpapers.json "$stage/wallpapers.json"
+        echo 'All eight wallpaper designs and their assets survived archive import.'
         exit ;;
     linux|android) ;;
     *) echo "Usage: $0 android|linux|prepare|pack|import-check" >&2; exit 2 ;;
