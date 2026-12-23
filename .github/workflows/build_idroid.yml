@@ -4,30 +4,26 @@ on:
     branches: ['coderabbit/idroid-automation-pipeline/1151714f']
   workflow_dispatch:
     inputs:
-      upload:
-        type: boolean
-        description: Upload APK and test artifacts (firmware uploads require private prewarm)
-        default: false
-      prewarm:
-        type: boolean
-        description: Use a private ARM runner and retain the bundle as a private artifact
-        default: false
-      publish:
-        type: boolean
-        description: Create a private draft release including prepared volumes
-        default: false
+      upload: {type: boolean, description: Upload APK and archive to Gofile, default: false}
+      prewarm: {type: boolean, description: Use labeled ARM runner and retain the bundle, default: false}
+      publish: {type: boolean, description: Create a draft release, default: false}
 permissions:
   contents: read
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: 2
 jobs:
   build-and-patch:
-    needs: arm64-spoof-test-and-pack
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
+      - name: Check Gofile secret before building
+        if: github.event_name == 'workflow_dispatch' && inputs.upload
+        env: {GOFILE_API_TOKEN: "${{ secrets.GOFILE_API_TOKEN }}"}
+        run: test -n "$GOFILE_API_TOKEN" || { echo 'GOFILE_API_TOKEN is unavailable' >&2; exit 1; }
+      - name: Test uploader without contacting Gofile
+        run: python3 -m unittest discover -s tests -p test_gofile_upload.py -v
       - uses: actions/setup-go@v6
         with: {go-version: '1.26', cache: false}
       - run: tools/ci.sh android
@@ -36,12 +32,10 @@ jobs:
           IDROID_COMPONENT_APK_URL: ${{ vars.IDROID_COMPONENT_APK_URL }}
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' || inputs.upload
-        with:
-          name: android-full
-          path: sandbox/iDroid/build/apk/idroid.apk
-          if-no-files-found: error
+        with: {name: android-full, path: sandbox/iDroid/build/apk/idroid.apk, if-no-files-found: error}
 
   arm64-spoof-test-and-pack:
+    needs: build-and-patch
     runs-on: ${{ inputs.prewarm && 'idroid-private-arm64' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 150
     steps:
@@ -51,12 +45,10 @@ jobs:
         with: {go-version: '1.26', cache: false}
       - run: tools/ci.sh linux
       - name: Verify Apple IPSW and prepare iPhone 14 volumes
-        env:
-          DROP_IPSW_AFTER_INSTALL: '1'
+        env: {DROP_IPSW_AFTER_INSTALL: '1'}
         run: tools/ci.sh prepare
       - name: Verify iOS boot, touch, and test-only full battery
-        env:
-          IDROID_SMOKE_BATTERY_100: '1'
+        env: {IDROID_SMOKE_BATTERY_100: '1'}
         run: tools/03_headless_smoke_test.sh
       - uses: actions/upload-artifact@v4
         if: always() && (github.event_name == 'push' || inputs.upload)
@@ -73,11 +65,18 @@ jobs:
         run: tools/ci.sh import-check
       - uses: actions/upload-artifact@v4
         if: always() && (github.event_name == 'push' || inputs.upload)
-        with:
-          name: import-result
-          path: build/artifacts/import.log
-          if-no-files-found: ignore
+        with: {name: import-result, path: build/artifacts/import.log, if-no-files-found: ignore}
+      - name: Fetch verified APK for Gofile
+        if: github.event_name == 'workflow_dispatch' && inputs.upload
+        uses: actions/download-artifact@v7
+        with: {name: android-full, path: build/gofile-apk}
+      - name: Upload checked APK and firmware to Gofile
+        if: github.event_name == 'workflow_dispatch' && inputs.upload
+        uses: ./.github/actions/gofile-upload
+        env: {GOFILE_API_TOKEN: "${{ secrets.GOFILE_API_TOKEN }}"}
+        with: {apk: build/gofile-apk/idroid.apk, parts-directory: build/release}
       - if: inputs.upload && inputs.prewarm
+
         uses: actions/upload-artifact@v4
         with:
           name: volumes
@@ -99,7 +98,7 @@ jobs:
         with: {name: android-full, path: release}
       - uses: actions/download-artifact@v7
         with: {name: volumes, path: release}
-      - name: Recheck bundle and APK before uploading the private draft
+      - name: Recheck bundle and APK before uploading the draft
         run: |
           sha256sum -c SHA256SUMS.txt
           unzip -t idroid.apk
