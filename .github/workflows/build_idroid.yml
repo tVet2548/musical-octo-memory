@@ -4,6 +4,10 @@ on:
     branches: ['coderabbit/idroid-automation-pipeline/1151714f']
   workflow_dispatch:
     inputs:
+      upload:
+        type: boolean
+        description: Upload APK and test artifacts (firmware uploads require private prewarm)
+        default: false
       prewarm:
         type: boolean
         description: Use a private ARM runner and retain the bundle as a private artifact
@@ -27,9 +31,13 @@ jobs:
       - uses: actions/setup-go@v6
         with: {go-version: '1.26', cache: false}
       - run: tools/ci.sh android
+        env:
+          GH_TOKEN: ${{ secrets.IDROID_UPSTREAM_ACTIONS_TOKEN || github.token }}
+          IDROID_COMPONENT_APK_URL: ${{ vars.IDROID_COMPONENT_APK_URL }}
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || inputs.upload
         with:
-          name: android-cpu
+          name: android-full
           path: sandbox/iDroid/build/apk/idroid.apk
           if-no-files-found: error
 
@@ -51,7 +59,7 @@ jobs:
           IDROID_SMOKE_BATTERY_100: '1'
         run: tools/03_headless_smoke_test.sh
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.event_name == 'push' || inputs.upload)
         with:
           name: panel
           path: |
@@ -64,12 +72,12 @@ jobs:
       - name: Verify and extract the real archive with the APK import engine
         run: tools/ci.sh import-check
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.event_name == 'push' || inputs.upload)
         with:
           name: import-result
           path: build/artifacts/import.log
           if-no-files-found: ignore
-      - if: inputs.prewarm && github.event.repository.private
+      - if: inputs.upload && inputs.prewarm && github.event.repository.private
         uses: actions/upload-artifact@v4
         with:
           name: volumes
@@ -80,7 +88,7 @@ jobs:
 
   publish-release:
     needs: [build-and-patch, arm64-spoof-test-and-pack]
-    if: inputs.publish && inputs.prewarm && github.event.repository.private
+    if: inputs.upload && inputs.publish && inputs.prewarm && github.event.repository.private
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -88,7 +96,7 @@ jobs:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
       - uses: actions/download-artifact@v7
-        with: {name: android-cpu, path: release}
+        with: {name: android-full, path: release}
       - uses: actions/download-artifact@v7
         with: {name: volumes, path: release}
       - name: Recheck bundle and APK before uploading the private draft
@@ -98,7 +106,7 @@ jobs:
         working-directory: release
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: a17-cpu-${{ github.run_id }}
+          tag_name: a17-full-${{ github.run_id }}
           draft: true
           fail_on_unmatched_files: true
           files: |

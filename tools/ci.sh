@@ -64,9 +64,30 @@ android)
     cd "$up"
     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;29.0.14206865'
     export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+    components=$(mktemp -d)
+    trap 'rm -rf -- "$components"' EXIT
+    reference="$components/iDroid-69cd944f.apk"
+    if [[ -n ${IDROID_COMPONENT_APK_URL:-} ]]; then
+        curl --fail --location --retry 3 --proto '=https' "$IDROID_COMPONENT_APK_URL" -o "$reference"
+    else
+        if ! gh api repos/tiann/iDroid/actions/artifacts/17628554763/zip > "$components/upstream.zip" 2>/dev/null; then
+            echo "Using public artifact mirror; the same pinned digests still apply."
+            curl --fail --location --retry 3 --proto '=https' \
+                https://nightly.link/tiann/iDroid/actions/artifacts/17628554763.zip -o "$components/upstream.zip"
+        fi
+        printf '%s  %s\n' 372e5f1cdb00ec1b5dd9d5fcf94c901bb3004baf31b784261371053b0a91011e \
+            "$components/upstream.zip" | sha256sum -c -
+        unzip -p "$components/upstream.zip" iDroid-69cd944f.apk > "$reference"
+    fi
+    python3 ../../tools/apk_components.py "$reference" --stage build
     scripts/build.sh
-    scripts/build-apk.sh
-    unzip -t build/apk/idroid.apk 'lib/arm64-v8a/libikernel.so' 'lib/arm64-v8a/libfwprep.so'
+    VERSION_NAME="a17-${rev:0:8}" scripts/build-apk.sh 2>&1 | tee build/apk.log
+    if grep '^build-apk.sh: no' build/apk.log; then
+        echo 'Incomplete APK build' >&2
+        exit 1
+    fi
+    unzip -t build/apk/idroid.apk
+    python3 ../../tools/apk_components.py "$reference" --verify build/apk/idroid.apk
     ;;
 linux)
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $(uname -m) == aarch64 ]]; then
