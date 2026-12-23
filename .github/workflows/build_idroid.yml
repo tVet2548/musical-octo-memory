@@ -42,7 +42,7 @@ jobs:
           if-no-files-found: error
 
   arm64-spoof-test-and-pack:
-    runs-on: ${{ inputs.prewarm && github.event.repository.private && 'idroid-private-arm64' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ inputs.prewarm && 'idroid-private-arm64' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
@@ -88,7 +88,7 @@ jobs:
 
   publish-release:
     needs: [build-and-patch, arm64-spoof-test-and-pack]
-    if: inputs.upload && inputs.publish && inputs.prewarm && github.event.repository.private
+    if: inputs.upload && inputs.publish && inputs.prewarm
     runs-on: ubuntu-24.04
     permissions:
       contents: write
