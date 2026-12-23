@@ -1,8 +1,8 @@
 diff --git a/app/res/values/strings.xml b/app/res/values/strings.xml
-index f021e62..74ed1a4 100644
+index f021e62..0e51a3e 100644
 --- a/app/res/values/strings.xml
 +++ b/app/res/values/strings.xml
-@@ -435,4 +435,11 @@
+@@ -435,4 +435,12 @@
      <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
      <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
      <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
@@ -12,6 +12,7 @@ index f021e62..74ed1a4 100644
 +    <string name="bundle_working">Verifying and importing the pre-warmed bundle…</string>
 +    <string name="bundle_failed">Bundle import failed: %1$s</string>
 +    <string name="bundle_ready">Ready to Boot</string>
++    <string name="bundle_marker_failed">Could not save the boot state. Try again.</string>
 +    <string name="bundle_ready_detail">The pre-warmed iOS bundle is installed. Start iOS when you are ready.</string>
  </resources>
 diff --git a/app/src/dev/idroid/panel/DownloadService.java b/app/src/dev/idroid/panel/DownloadService.java
@@ -141,8 +142,21 @@ index ec34968..8ae5b57 100644
          return b.build();
      }
  
+diff --git a/app/src/dev/idroid/panel/Setup.java b/app/src/dev/idroid/panel/Setup.java
+index 05c4c56..f3dfc3e 100644
+--- a/app/src/dev/idroid/panel/Setup.java
++++ b/app/src/dev/idroid/panel/Setup.java
+@@ -69,7 +69,7 @@ final class Setup {
+      * guide does, and the scripts that open the app expect iOS.
+      */
+     static boolean needed(Context c) {
+-        if (!Kernel.hasFirmware(c)) return true;
++        if (!Kernel.hasFirmware(c) || BundleImport.imported(c)) return true;
+         if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+         if (needsMacGuide(c)) return true;
+         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
 diff --git a/app/src/dev/idroid/panel/SetupActivity.java b/app/src/dev/idroid/panel/SetupActivity.java
-index fe7f996..b08f946 100644
+index fe7f996..192d7c7 100644
 --- a/app/src/dev/idroid/panel/SetupActivity.java
 +++ b/app/src/dev/idroid/panel/SetupActivity.java
 @@ -44,6 +44,11 @@ public final class SetupActivity extends Activity {
@@ -151,40 +165,36 @@ index fe7f996..b08f946 100644
  
 +    private static final int PICK_BUNDLE = 43, PICK_BUNDLE_FOLDER = 44;
 +    private Uri bundlePart;
-+    private boolean shownBundle, importChecked;
++    private boolean shownBundle;
 +    private String shownBundleError;
 +
      private Ui ui;
      private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
  
-@@ -130,6 +135,9 @@ public final class SetupActivity extends Activity {
+@@ -130,10 +135,13 @@ public final class SetupActivity extends Activity {
          if (saved != null) {
              step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
              phantomCommands = saved.getBoolean("phantomCommands");
 +            bundlePart = saved.getParcelable("bundlePart");
 +            shownBundle = saved.getBoolean("shownBundle");
-+            importChecked = saved.getBoolean("importChecked");
          }
          else if (DownloadService.cleaning())
              step = getIntent().getBooleanExtra(FIRMWARE_STEP, false) ? Step.FIRMWARE : Step.DEVICE;
-@@ -137,12 +145,16 @@ public final class SetupActivity extends Activity {
+         else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
++        else if (BundleImport.imported(this)) step = bundleReadyStep();
          else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
          else if (bootRefused()) step = Step.GPU;
          else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
-+        else if (BundleImport.imported(this)) step = Step.DEVICE;
-         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
-     }
- 
+@@ -143,6 +151,8 @@ public final class SetupActivity extends Activity {
      @Override
      protected void onSaveInstanceState(Bundle out) {
          super.onSaveInstanceState(out);
 +        out.putParcelable("bundlePart", bundlePart);
 +        out.putBoolean("shownBundle", shownBundle);
-+        out.putBoolean("importChecked", importChecked);
          out.putString("step", step.name());
          out.putBoolean("phantomCommands", phantomCommands);
      }
-@@ -183,7 +195,9 @@ public final class SetupActivity extends Activity {
+@@ -183,7 +193,9 @@ public final class SetupActivity extends Activity {
      private final Runnable tick = new Runnable() {
          @Override
          public void run() {
@@ -195,7 +205,7 @@ index fe7f996..b08f946 100644
                      || (!shownCleaning && DownloadService.running() && step != Step.FIRMWARE)
                      || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())) {
                  render();
-@@ -210,6 +224,26 @@ public final class SetupActivity extends Activity {
+@@ -210,6 +222,24 @@ public final class SetupActivity extends Activity {
      private void render() {
          body.removeAllViews();
          progress = null;
@@ -213,16 +223,14 @@ index fe7f996..b08f946 100644
 +        if (shownBundle) {
 +            shownBundle = false;
 +            if (BundleImport.imported(this)) {
-+                step = importChecked
-+                        ? (Setup.phantom(this) == Setup.Phantom.ON ? Step.BACKGROUND : Step.FIRST_BOOT)
-+                        : Step.DEVICE;
++                step = bundleReadyStep();
 +            }
 +        }
 +        shownBundleError = DownloadService.bundleError();
          // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
          shownCleaning = DownloadService.cleaning();
          if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
-@@ -246,6 +280,8 @@ public final class SetupActivity extends Activity {
+@@ -246,6 +276,8 @@ public final class SetupActivity extends Activity {
              case FIRMWARE: firmware(); break;
              case FIRST_BOOT: firstBoot(); break;
          }
@@ -231,7 +239,7 @@ index fe7f996..b08f946 100644
          next.setAlpha(next.isEnabled() ? 1 : 0.4f);
      }
  
-@@ -268,6 +304,7 @@ public final class SetupActivity extends Activity {
+@@ -268,6 +300,7 @@ public final class SetupActivity extends Activity {
          // Until the switch is made the app is still the device before: Start waits for it, or
          // the steps that follow would be that one's.
          next.setEnabled(!switching);
@@ -239,7 +247,7 @@ index fe7f996..b08f946 100644
      }
  
      /** One device of the welcome step's choice: its system, then its name and what it costs to have. */
-@@ -712,6 +749,7 @@ public final class SetupActivity extends Activity {
+@@ -712,6 +745,7 @@ public final class SetupActivity extends Activity {
                  break;
              }
          next.setEnabled(p != Setup.Phantom.ON);
@@ -247,7 +255,7 @@ index fe7f996..b08f946 100644
      }
  
      /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
-@@ -766,6 +804,7 @@ public final class SetupActivity extends Activity {
+@@ -766,6 +800,7 @@ public final class SetupActivity extends Activity {
          Device device = Device.current(this);
          text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
          offerCleanup();
@@ -255,7 +263,7 @@ index fe7f996..b08f946 100644
          if (DownloadService.localRunning()) {
              text(body, getString(R.string.local_install), 15, WHITE);
              progress = ui.progress(body, dp(20));
-@@ -863,9 +902,65 @@ public final class SetupActivity extends Activity {
+@@ -863,9 +898,69 @@ public final class SetupActivity extends Activity {
                  .show());
      }
  
@@ -278,11 +286,15 @@ index fe7f996..b08f946 100644
 +        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
 +    }
 +
++    private Step bundleReadyStep() {
++        Setup.CpuCheck cpu = Setup.checkCpu();
++        if (cpu.missingRequired != null || !Setup.kernelOk(cpu.pauth)) return Step.DEVICE;
++        if (!cpuAllowed() && !Boolean.FALSE.equals(cpuRendering())) return Step.GPU;
++        return Setup.phantom(this) == Setup.Phantom.ON ? Step.BACKGROUND : Step.FIRST_BOOT;
++    }
++
 +    private void startBundle(Uri archive, Uri folder) {
 +        if (!BundleImport.available(this) || DownloadService.running() || DownloadService.cleaning()) return;
-+        Setup.CpuCheck cpu = Setup.checkCpu();
-+        importChecked = cpu.missingRequired == null && Setup.kernelOk(cpu.pauth)
-+                && (cpuAllowed() || Boolean.FALSE.equals(cpuRendering()));
 +        try {
 +            DownloadService.startBundle(this, archive, folder);
 +            shownBundle = true;
@@ -321,7 +333,7 @@ index fe7f996..b08f946 100644
          if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
                  && !DownloadService.running() && !Kernel.hasFirmware(this)
                  && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
-@@ -915,8 +1010,10 @@ public final class SetupActivity extends Activity {
+@@ -915,13 +1010,23 @@ public final class SetupActivity extends Activity {
  
      private void firstBoot() {
          title.setText(words(getText(R.string.first_boot_title)));
@@ -333,6 +345,19 @@ index fe7f996..b08f946 100644
          boolean firmware = Kernel.hasFirmware(this);
          if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
          next.setText(words(getText(R.string.first_boot_start)));
+         next.setEnabled(firmware);
+         next.setOnClickListener(v -> {
++            if (imported && Setup.phantom(this) == Setup.Phantom.ON) {
++                go(Step.BACKGROUND);
++                return;
++            }
++            if (imported && !BundleImport.clearReady(this)) {
++                text(body, getString(R.string.bundle_marker_failed), 15, RED);
++                return;
++            }
+             Setup.markDone(this);
+             startActivity(new Intent(this, MainActivity.class));
+             finish();
 diff --git a/tools/fwprep/main.go b/tools/fwprep/main.go
 index 85a466d..5b52097 100644
 --- a/tools/fwprep/main.go

@@ -60,6 +60,11 @@ final class BundleImport {
         return Device.current(c) == Device.PHONE && new File(Kernel.home(c), "root/" + MARKER).isFile();
     }
 
+    static boolean clearReady(Context c) {
+        File marker = new File(Kernel.home(c), "root/" + MARKER);
+        return !marker.exists() || marker.delete();
+    }
+
     void stop() {
         stopped = true;
         Process p = process;
@@ -221,6 +226,8 @@ final class BundleImport {
             synchronized (Kernel.class) {
                 if (stopped || !available(context)) throw new IOException("Import cancelled or setup changed");
                 Files.move(image.toPath(), root.toPath());
+                // The pending Start marker keeps Setup.needed true even after recording DONE.
+                Setup.markDone(context);
             }
         } finally {
             FirmwareInstall.deleteTree(stage);
