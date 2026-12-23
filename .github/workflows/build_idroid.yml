@@ -6,7 +6,7 @@ on:
     inputs:
       prewarm:
         type: boolean
-        description: Prepare local firmware on a private ARM runner with 80 GiB free
+        description: Use a private ARM runner and retain the bundle as a private artifact
         default: false
       publish:
         type: boolean
@@ -41,19 +41,22 @@ jobs:
       - uses: actions/setup-go@v6
         with: {go-version: '1.26', cache: false}
       - run: tools/ci.sh linux
-      - name: Synthetic panel and archive test
-        if: "!inputs.prewarm"
-        run: tools/ci.sh fixture
-      - if: inputs.prewarm && github.event.repository.private
-        run: tools/ci.sh prewarm
+      - name: Verify Apple IPSW and prepare iPhone 14 volumes
+        env:
+          DROP_IPSW_AFTER_INSTALL: '1'
+        run: tools/ci.sh prepare
+      - name: Boot iOS with source-built ikernel and capture SpringBoard
+        run: tools/03_headless_smoke_test.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: panel
           path: |
             build/artifacts/screenshots/*.png
-            build/artifacts/fps_boot.log
+            build/artifacts/*.log
           if-no-files-found: warn
+      - name: Package post-boot volumes and check part hashes
+        run: tools/ci.sh pack
       - if: inputs.prewarm && github.event.repository.private
         uses: actions/upload-artifact@v4
         with:

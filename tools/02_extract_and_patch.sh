@@ -9,7 +9,7 @@ die() { echo "$*" >&2; exit 1; }
 fwprep=$(command -v "${FWPREP:-fwprep}") || die 'Build scripts/build-fwprep.sh host on ARM64 first.'
 ikernel=$(command -v "${IKERNEL:-ikernel}") || die 'Set IKERNEL to the Linux ARM64 ikernel binary.'
 ikernel=$(realpath -e "$ikernel")
-for target in build/rootfs build/var; do
+for target in build/rootfs build/var build/disks; do
     [[ ! -e $target && ! -L $target ]] || die "Refusing to overwrite $target"
 done
 
@@ -19,8 +19,16 @@ stage=$(mktemp -d "$PWD/build/.prepare.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 root=$stage/root
 "$fwprep" install -local-ipsw -firmware "$stage/firmware" -root "$root" \
-    -device iPhone14,7 -ikernel "$ikernel" < "$ipsw"
-[[ -f $root/.system-volume && -f $root/private/var/.data-volume ]] || die 'Incomplete install'
+    -device iPhone14,7 -ikernel "$ikernel" < "$ipsw" 2>&1 | sed -u '/^progress /d'
+# fwprep formats a sparse disk beside the guest root; ikernel uses it for
+# boot-time APFS checks. Keep it on the same filesystem when publishing.
+for file in .system-volume private/var/.data-volume sbin/launchd System/Library/CoreServices/SpringBoard.app/SpringBoard; do
+    [[ -f $root/$file ]] || die "Incomplete install: missing $file"
+done
+[[ -s $stage/disks/disk0s1 ]] || die 'Missing APFS image'
+if [[ ${DROP_IPSW_AFTER_INSTALL:-0} == 1 ]]; then
+    rm -- "$ipsw"
+fi
 "$fwprep" locale -root "$root" -languages en,vi -reducemotion yes -reducetransparency yes
 
 # Only drop optional wallpaper proxies that fwprep itself moved aside, OTA
@@ -34,5 +42,6 @@ find -P "$root" -xdev -type d \( -name '*.dSYM' \
 
 # GPU compatibility is applied at APK build and driver selection, not to
 # the IPSW. Keep the Data volume inside the guest as ikernel expects.
+mv -T "$stage/disks" build/disks
 mv -T "$root" build/rootfs
 ln -sT rootfs/private/var build/var

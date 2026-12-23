@@ -4,25 +4,27 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 up=sandbox/iDroid
 rev=69cd944fd1f589cf6ba82047732005a09b909e38
-if [[ $1 == fixture ]]; then
-    mkdir build/rootfs
-    mkdir -p build/rootfs/{private/var,sbin}
-    touch build/rootfs/{.system-volume,private/var/.data-volume,sbin/launchd}
-    ln -s rootfs/private/var build/var
-    IKERNEL="$PWD/tools/panel_fixture.py" tools/03_headless_smoke_test.sh
-    tools/04_pack_and_split.sh
-    (cd build/release && sha256sum -c SHA256SUMS.txt)
-    exit
-fi
-if [[ $1 == prewarm ]]; then
-    [[ $(df -PB1 . | awk 'END{print $4}') -ge 85899345920 ]] || exit 1
-    export IKERNEL="$PWD/build/ikernel" FWPREP="$PWD/$up/build/host/fwprep"
-    tools/01_fetch_ipsw.py
-    tools/02_extract_and_patch.sh
-    tools/03_headless_smoke_test.sh
-    tools/04_pack_and_split.sh
-    exit
-fi
+case ${1:-} in
+    prepare)
+        export FWPREP="$PWD/$up/build/host/fwprep" IKERNEL="$PWD/build/ikernel"
+        mkdir -p build/artifacts
+        exec > >(tee build/artifacts/prepare.log) 2>&1
+        df -h .
+        grep -m1 '^Features' /proc/cpuinfo
+        sha256sum "$IKERNEL" "$FWPREP"
+        tools/01_fetch_ipsw.py
+        tools/02_extract_and_patch.sh
+        df -h .
+        exit ;;
+    pack)
+        test -s build/rootfs/private/var/mobile/Library/SpringBoard/IconState.plist
+        tools/04_pack_and_split.sh
+        cd build/release
+        sha256sum -c SHA256SUMS.txt
+        exit ;;
+    linux|android) ;;
+    *) echo "Usage: $0 android|linux|prepare|pack" >&2; exit 2 ;;
+esac
 git init -q "$up"
 git -C "$up" fetch --depth=1 https://github.com/tiann/iDroid.git "$rev"
 git -C "$up" checkout --detach "$rev"
@@ -47,7 +49,11 @@ android)
     unzip -t build/apk/idroid.apk 'lib/arm64-v8a/libikernel.so' 'lib/arm64-v8a/libfwprep.so'
     ;;
 linux)
-    sudo apt-get install -y g++-14 xvfb xauth xdotool imagemagick python3-pil.imagetk python3-tk mesa-vulkan-drivers aria2 zstd
+    if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $(uname -m) == aarch64 ]]; then
+        # Only the disposable Linux runner needs room for a full local IPSW.
+        sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+    fi
+    sudo apt-get install -y patch zlib1g-dev g++-14 xvfb xauth xdotool imagemagick python3-pil.imagetk python3-tk mesa-vulkan-drivers aria2 zstd
     CXX=g++-14 cmake -S "$up" -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
     cmake --build build --target ikernel
     "$up/scripts/build-fwprep.sh" host
