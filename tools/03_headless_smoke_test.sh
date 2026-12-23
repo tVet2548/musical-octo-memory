@@ -24,11 +24,14 @@ fi
 icd=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json
 [[ -f $icd ]] || icd=/usr/share/vulkan/icd.d/lvp_icd.json
 test -s "$icd"
-sudo systemd-run --scope -p MemoryMax=4500M -p CPUQuota=400% \
+# Stop guests that created new process groups before the archive is read.
+unit="idroid-$(cat /proc/sys/kernel/random/uuid).scope"
+trap 'sudo systemctl stop "$unit" 2>/dev/null || true' EXIT
+sudo systemd-run --scope --unit="$unit" -p MemoryMax=4500M -p CPUQuota=400% \
     sudo -u "$(id -un)" env VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" GALLIUM_HUD=fps \
     PYTHONPATH="$PWD/sandbox/iDroid/tools" \
     xvfb-run -n 99 -s '-screen 0 1080x2340x24 -nolisten tcp' \
-    python3 -u - "${IKERNEL:-build/ikernel}" <<'PY'
+    /usr/bin/python3 -u - "${IKERNEL:-build/ikernel}" <<'PY'
 import os
 from pathlib import Path
 import signal

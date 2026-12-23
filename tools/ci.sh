@@ -4,6 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 up=sandbox/iDroid
 rev=69cd944fd1f589cf6ba82047732005a09b909e38
+if [[ $1 == fixture ]]; then
+    mkdir build/rootfs
+    mkdir -p build/rootfs/{private/var,sbin}
+    touch build/rootfs/{.system-volume,private/var/.data-volume,sbin/launchd}
+    ln -s rootfs/private/var build/var
+    IKERNEL="$PWD/tools/panel_fixture.py" tools/03_headless_smoke_test.sh
+    tools/04_pack_and_split.sh
+    (cd build/release && sha256sum -c SHA256SUMS.txt)
+    exit
+fi
 if [[ $1 == prewarm ]]; then
     [[ $(df -PB1 . | awk 'END{print $4}') -ge 85899345920 ]] || exit 1
     export IKERNEL="$PWD/build/ikernel" FWPREP="$PWD/$up/build/host/fwprep"
@@ -23,6 +33,7 @@ case $1 in
 android)
     cd "$up"
     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;29.0.14206865'
+    export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
     scripts/build.sh
     scripts/build-apk.sh
     unzip -t build/apk/idroid.apk 'lib/arm64-v8a/libikernel.so' 'lib/arm64-v8a/libfwprep.so'
