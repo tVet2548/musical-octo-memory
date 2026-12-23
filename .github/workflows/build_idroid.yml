@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       upload: {type: boolean, description: Upload APK and archive to Gofile, default: false}
-      prewarm: {type: boolean, description: Use a private ARM runner and retain the bundle, default: false}
-      publish: {type: boolean, description: Create a private draft release, default: false}
+      prewarm: {type: boolean, description: Use labeled ARM runner and retain the bundle, default: false}
+      publish: {type: boolean, description: Create a draft release, default: false}
 permissions:
   contents: read
 env:
@@ -36,7 +36,7 @@ jobs:
 
   arm64-spoof-test-and-pack:
     needs: build-and-patch
-    runs-on: ${{ inputs.prewarm && github.event.repository.private && 'idroid-private-arm64' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ inputs.prewarm && 'idroid-private-arm64' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v6
@@ -75,7 +75,8 @@ jobs:
         uses: ./.github/actions/gofile-upload
         env: {GOFILE_API_TOKEN: "${{ secrets.GOFILE_API_TOKEN }}"}
         with: {apk: build/gofile-apk/idroid.apk, parts-directory: build/release}
-      - if: inputs.upload && inputs.prewarm && github.event.repository.private
+      - if: inputs.upload && inputs.prewarm
+
         uses: actions/upload-artifact@v4
         with:
           name: volumes
@@ -86,7 +87,7 @@ jobs:
 
   publish-release:
     needs: [build-and-patch, arm64-spoof-test-and-pack]
-    if: inputs.upload && inputs.publish && inputs.prewarm && github.event.repository.private
+    if: inputs.upload && inputs.publish && inputs.prewarm
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -97,7 +98,7 @@ jobs:
         with: {name: android-full, path: release}
       - uses: actions/download-artifact@v7
         with: {name: volumes, path: release}
-      - name: Recheck bundle and APK before uploading the private draft
+      - name: Recheck bundle and APK before uploading the draft
         run: |
           sha256sum -c SHA256SUMS.txt
           unzip -t idroid.apk
