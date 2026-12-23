@@ -61,6 +61,12 @@ android)
     sudo apt-get install -y patch zlib1g-dev zstd
     "$up/scripts/build-fwprep.sh" host
     python3 tools/android-import/test_bundle.py "$up/build/host/fwprep"
+    (
+        picker_tests=$(mktemp -d)
+        trap 'rm -rf -- "$picker_tests"' EXIT
+        javac -d "$picker_tests" "$up/app/src/dev/idroid/panel/BundleSelection.java" tools/android-import/BundleSelectionTest.java
+        java -cp "$picker_tests" dev.idroid.panel.BundleSelectionTest
+    )
     cd "$up"
     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;29.0.14206865'
     export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"

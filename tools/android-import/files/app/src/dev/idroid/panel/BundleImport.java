@@ -25,23 +25,22 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.List;
 
 final class BundleImport {
-    static final String ARCHIVE = "idroid_a17_prewarmed.tar.zst";
-    static final String PART = ARCHIVE + ".part";
     private static final String MARKER = ".prewarmed-import";
     private static final String STAGE = ".prewarmed-staging";
     private final Context context;
     private final ContentResolver resolver;
-    private final Uri selected, folder;
+    private final List<Uri> documents;
+    private final Uri folder;
     private volatile Process process;
     private volatile boolean stopped;
 
-    BundleImport(Context context, Uri selected, Uri folder) {
+    BundleImport(Context context, List<Uri> documents, Uri folder) {
         this.context = context.getApplicationContext();
         resolver = context.getContentResolver();
-        this.selected = selected;
+        this.documents = documents;
         this.folder = folder;
     }
 
@@ -71,64 +70,41 @@ final class BundleImport {
         if (p != null) p.destroyForcibly();
     }
 
-    private InputStream open(Uri uri) throws IOException {
-        InputStream in = resolver.openInputStream(uri);
-        if (in == null) throw new IOException("Could not open a bundle file");
-        return in;
+    private InputStream open(Uri uri, String name) throws IOException {
+        try {
+            InputStream in = resolver.openInputStream(uri);
+            if (in != null) return in;
+        } catch (IOException | SecurityException e) {
+            throw new IOException("Could not open " + name + ". Select the downloaded file again.", e);
+        }
+        throw new IOException("Could not open " + name + ". Select the downloaded file again.");
     }
 
-    private static final class Part {
-        final Uri uri;
-        final String name;
-        String hash;
-        Part(Uri uri, String name) { this.uri = uri; this.name = name; }
-    }
-
-    private ArrayList<Part> parts() throws IOException {
-        ArrayList<Part> result = new ArrayList<>();
-        String name = displayName(resolver, selected);
-        if (ARCHIVE.equals(name)) {
-            result.add(new Part(selected, name));
-            return result;
-        }
-        if (!((PART + "000").equals(name)) || folder == null
-                || !selected.getAuthority().equals(folder.getAuthority())) {
-            throw new IOException("Choose the archive or part000 and its containing folder");
-        }
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(folder,
-                DocumentsContract.getTreeDocumentId(folder));
-        TreeMap<Integer, Part> siblings = new TreeMap<>();
-        Uri sums = null;
-        try (Cursor c = resolver.query(children, new String[]{Document.COLUMN_DOCUMENT_ID,
-                Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE}, null, null, null)) {
-            if (c == null) throw new IOException("Could not list the bundle folder");
-            while (c.moveToNext()) {
-                String sibling = c.getString(1);
-                if (sibling == null || Document.MIME_TYPE_DIR.equals(c.getString(2))) continue;
-                Uri uri = DocumentsContract.buildDocumentUriUsingTree(folder, c.getString(0));
-                if (sibling.equals("SHA256SUMS.txt")) {
-                    if (sums != null) throw new IOException("Duplicate SHA256SUMS.txt");
-                    sums = uri;
-                } else if (sibling.startsWith(PART)) {
-                    String suffix = sibling.substring(PART.length());
-                    if (!suffix.matches("[0-9]{3}")) continue;
-                    int i = Integer.parseInt(suffix);
-                    if (i == 0 && !DocumentsContract.getDocumentId(selected).equals(c.getString(0)))
-                        throw new IOException("Select the folder containing the chosen part000");
-                    if (siblings.put(i, new Part(uri, sibling)) != null)
-                        throw new IOException("Duplicate chunk " + sibling);
+    private ArrayList<BundleSelection.File<Uri>> parts() throws IOException {
+        BundleSelection<Uri> selection = new BundleSelection<>();
+        if (folder == null) {
+            for (Uri document : documents) selection.add(document, displayName(resolver, document), false);
+        } else {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(folder,
+                    DocumentsContract.getTreeDocumentId(folder));
+            try (Cursor c = resolver.query(children, new String[]{Document.COLUMN_DOCUMENT_ID,
+                    Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE}, null, null, null)) {
+                if (c == null) throw new IOException("Could not list the bundle folder");
+                while (c.moveToNext()) {
+                    if (Document.MIME_TYPE_DIR.equals(c.getString(2))) continue;
+                    Uri uri = DocumentsContract.buildDocumentUriUsingTree(folder, c.getString(0));
+                    selection.add(uri, c.getString(1), true);
                 }
             }
         }
-        if (siblings.isEmpty()) throw new IOException("No bundle chunks in the selected folder");
-        for (int i = 0; i < siblings.size(); i++) {
-            Part part = siblings.get(i);
-            if (part == null) throw new IOException(String.format(Locale.ROOT, "Missing chunk part%03d", i));
-            result.add(part);
-        }
+        ArrayList<BundleSelection.File<Uri>> result = selection.ordered();
+        Uri sums = selection.checksums;
+        // SHA256SUMS.txt in our split releases contains checksums for the chunks.
+        if (sums != null && !BundleSelection.isChunk(result.get(0).name))
+            sums = null;
         if (sums != null) {
             Map<String, String> hashes = new HashMap<>();
-            try (InputStream in = open(sums)) {
+            try (InputStream in = open(sums, BundleSelection.CHECKSUMS)) {
                 byte[] bytes = new byte[128 * 1024 + 1];
                 int n = 0;
                 while (n < bytes.length) {
@@ -144,11 +120,12 @@ final class BundleImport {
                         throw new IOException("Duplicate checksum entry");
                 }
             }
-            if (hashes.size() != result.size()) throw new IOException("Checksum manifest and chunk count differ");
-            for (Part part : result) {
+            for (BundleSelection.File<Uri> part : result) {
                 part.hash = hashes.get(part.name);
                 if (part.hash == null) throw new IOException("Missing checksum for " + part.name);
             }
+            if (hashes.size() != result.size())
+                throw new IOException("Selected chunks do not match SHA256SUMS.txt. Select all parts listed in it.");
         }
         return result;
     }
@@ -158,7 +135,7 @@ final class BundleImport {
         catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
     }
 
-    private byte[] stream(ArrayList<Part> parts, File stage) throws IOException, InterruptedException {
+    private byte[] stream(ArrayList<BundleSelection.File<Uri>> parts, File stage) throws IOException, InterruptedException {
         if (stopped) throw new IOException("Import cancelled");
         Device d = Device.PHONE;
         ArrayList<String> cmd = new ArrayList<>(Arrays.asList(
@@ -173,9 +150,9 @@ final class BundleImport {
             if (stopped) p.destroyForcibly();
             try (OutputStream out = p.getOutputStream()) {
                 byte[] buf = new byte[256 * 1024];
-                for (Part part : parts) {
+                for (BundleSelection.File<Uri> part : parts) {
                     MessageDigest chunk = digest();
-                    try (InputStream in = open(part.uri)) {
+                    try (InputStream in = open(part.source, part.name)) {
                         for (int n; (n = in.read(buf)) != -1; ) {
                             if (stopped) throw new IOException("Import cancelled");
                             if (part.hash != null) chunk.update(buf, 0, n);
@@ -197,7 +174,12 @@ final class BundleImport {
                 for (String line; (line = r.readLine()) != null; )
                     if (line.startsWith("error ")) detail = line.substring(6);
             }
-            if (p.waitFor() != 0) throw new IOException(detail == null ? "Could not read bundle" : detail, streamError);
+            if (p.waitFor() != 0) {
+                boolean split = BundleSelection.isChunk(parts.get(0).name);
+                if (split && ("unexpected EOF".equals(detail) || "missing tar end marker".equals(detail)))
+                    detail = "The archive ended early. Select every .part file together and check that each finished downloading.";
+                throw new IOException(detail == null ? "Could not read bundle" : detail, streamError);
+            }
             if (streamError != null) throw streamError;
             return whole.digest();
         } finally {
@@ -215,7 +197,7 @@ final class BundleImport {
         File root = new File(home, "root");
         if (!available(context)) throw new IOException("iPhone 14 firmware already exists");
         if (!FirmwareInstall.deleteTree(stage)) throw new IOException("Could not clear the interrupted import");
-        ArrayList<Part> parts = parts();
+        ArrayList<BundleSelection.File<Uri>> parts = parts();
         byte[] verified = stream(parts, null);
         if (!stage.mkdir()) throw new IOException("Could not create import staging directory");
         try {
