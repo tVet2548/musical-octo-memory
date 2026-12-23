@@ -23,9 +23,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.List;
 
 final class BundleImport {
     private static final String MARKER = ".prewarmed-import";
@@ -120,12 +120,7 @@ final class BundleImport {
                         throw new IOException("Duplicate checksum entry");
                 }
             }
-            for (BundleSelection.File<Uri> part : result) {
-                part.hash = hashes.get(part.name);
-                if (part.hash == null) throw new IOException("Missing checksum for " + part.name);
-            }
-            if (hashes.size() != result.size())
-                throw new IOException("Selected chunks do not match SHA256SUMS.txt. Select all parts listed in it.");
+            BundleSelection.applyChecksums(result, hashes);
         }
         return result;
     }
@@ -146,14 +141,31 @@ final class BundleImport {
         process = p;
         MessageDigest whole = digest();
         IOException streamError = null;
+        IOException inputError = null;
         try {
             if (stopped) p.destroyForcibly();
             try (OutputStream out = p.getOutputStream()) {
                 byte[] buf = new byte[256 * 1024];
                 for (BundleSelection.File<Uri> part : parts) {
                     MessageDigest chunk = digest();
-                    try (InputStream in = open(part.source, part.name)) {
-                        for (int n; (n = in.read(buf)) != -1; ) {
+                    InputStream input;
+                    try {
+                        input = open(part.source, part.name);
+                    } catch (IOException e) {
+                        inputError = e;
+                        throw e;
+                    }
+                    try (InputStream in = input) {
+                        for (;;) {
+                            int n;
+                            try {
+                                n = in.read(buf);
+                            } catch (IOException e) {
+                                inputError = new IOException("Could not read " + part.name
+                                        + ". Check that the download finished.", e);
+                                throw inputError;
+                            }
+                            if (n == -1) break;
                             if (stopped) throw new IOException("Import cancelled");
                             if (part.hash != null) chunk.update(buf, 0, n);
                             whole.update(buf, 0, n);
@@ -163,7 +175,11 @@ final class BundleImport {
                     if (part.hash != null) {
                         StringBuilder hex = new StringBuilder(64);
                         for (byte b : chunk.digest()) hex.append(String.format(Locale.ROOT, "%02x", b & 255));
-                        if (!part.hash.contentEquals(hex)) throw new IOException("Checksum mismatch: " + part.name);
+                        if (!part.hash.contentEquals(hex)) {
+                            inputError = new IOException("Checksum mismatch: " + part.name
+                                    + ". Download this part again from the same bundle.");
+                            throw inputError;
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -173,12 +189,20 @@ final class BundleImport {
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 for (String line; (line = r.readLine()) != null; )
                     if (line.startsWith("error ")) detail = line.substring(6);
+                    else if (line.startsWith("fwprep: ") && detail == null) detail = line.substring(8);
             }
-            if (p.waitFor() != 0) {
+            int exit = p.waitFor();
+            if (inputError != null) throw inputError;
+            if (exit != 0) {
                 boolean split = BundleSelection.isChunk(parts.get(0).name);
-                if (split && ("unexpected EOF".equals(detail) || "missing tar end marker".equals(detail)))
-                    detail = "The archive ended early. Select every .part file together and check that each finished downloading.";
-                throw new IOException(detail == null ? "Could not read bundle" : detail, streamError);
+                if (split && detail != null && (detail.endsWith("EOF") || detail.contains("missing tar end marker"))) {
+                    String last = parts.get(parts.size() - 1).name;
+                    detail = "The archive ended early at or before " + last
+                            + ". Select every part listed in SHA256SUMS.txt and check that each finished downloading.";
+                }
+                String step = stage == null ? "Verification failed" : "Extraction failed";
+                if (detail == null) detail = "the archive helper exited (code " + exit + ")";
+                throw new IOException(step + ": " + detail, streamError);
             }
             if (streamError != null) throw streamError;
             return whole.digest();

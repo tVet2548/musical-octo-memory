@@ -3,6 +3,7 @@ package dev.idroid.panel;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 public final class BundleSelectionTest {
@@ -38,6 +39,15 @@ public final class BundleSelectionTest {
         fails(gap::ordered, "Missing chunk part001");
         fails(() -> gap.add("different-uri0", PART + "000", false), "Duplicate chunk");
         fails(() -> gap.add("invalid", "idroid.apk", false), "Unexpected file");
+        BundleSelection<String> four = new BundleSelection<>();
+        for (int i = 0; i < 4; i++) four.add("uri" + i, PART + "00" + i, false);
+        var expected = Map.of(PART + "000", "0", PART + "001", "1", PART + "002", "2",
+                PART + "003", "3", PART + "004", "4");
+        fails(() -> BundleSelection.applyChecksums(four.ordered(), expected), "Missing from your selection: " + PART + "004");
+        four.add("uri4", PART + "004", false);
+        var complete = four.ordered();
+        BundleSelection.applyChecksums(complete, expected);
+        check("4".equals(complete.get(4).hash), "bind the expected checksum to the last chunk");
         System.out.println("Bundle selection regression tests passed");
     }
 

@@ -4,6 +4,8 @@ package dev.idroid.panel;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 
@@ -47,6 +49,21 @@ final class BundleSelection<T> {
         } else if (!fromFolder) {
             throw new IOException(name == null ? "Android did not provide a name for a selected file"
                     : "Unexpected file: " + name + ". Choose " + ARCHIVE + " or all of its .part files.");
+        }
+    }
+
+    static <T> void applyChecksums(ArrayList<File<T>> files, Map<String, String> hashes) throws IOException {
+        TreeSet<String> missing = new TreeSet<>(hashes.keySet());
+        for (String name : missing) {
+            if (!isChunk(name)) throw new IOException("SHA256SUMS.txt does not describe this split bundle");
+        }
+        for (File<T> file : files) missing.remove(file.name);
+        if (!missing.isEmpty())
+            throw new IOException("Missing from your selection: " + String.join(", ", missing));
+        for (File<T> file : files) {
+            file.hash = hashes.get(file.name);
+            if (file.hash == null)
+                throw new IOException(file.name + " is not listed in SHA256SUMS.txt. Use files from the same download.");
         }
     }
 
