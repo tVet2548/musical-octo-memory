@@ -77,7 +77,7 @@ def main():
         else:
             with ZipFile(args.verify) as rebuilt:
                 for name in paths:
-                    if not rebuilt.getinfo(name).file_size:
+                    if not rebuilt.getinfo(name).file_size and original.getinfo(name).file_size:
                         raise SystemExit(f"Empty APK component: {name}")
                     if name.startswith("assets/") and rebuilt.read(name) != original.read(name):
                         raise SystemExit(f"Altered guest component: {name}")
