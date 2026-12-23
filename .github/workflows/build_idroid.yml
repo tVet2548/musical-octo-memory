@@ -77,7 +77,7 @@ jobs:
           name: import-result
           path: build/artifacts/import.log
           if-no-files-found: ignore
-      - if: inputs.upload && inputs.prewarm && github.event.repository.private
+      - if: inputs.upload && inputs.prewarm
         uses: actions/upload-artifact@v4
         with:
           name: volumes
