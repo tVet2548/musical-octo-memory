@@ -1,8 +1,8 @@
 diff --git a/app/res/values/strings.xml b/app/res/values/strings.xml
-index f021e62..aaf8461 100644
+index f021e62..78491ef 100644
 --- a/app/res/values/strings.xml
 +++ b/app/res/values/strings.xml
-@@ -435,4 +435,14 @@
+@@ -435,4 +435,16 @@
      <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
      <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
      <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
@@ -12,13 +12,15 @@ index f021e62..aaf8461 100644
 +    <string name="bundle_choose_folder">Choose folder</string>
 +    <string name="bundle_picker_unavailable">Could not open the storage picker or start the import.</string>
 +    <string name="bundle_working">Verifying and importing the pre-warmed bundle…</string>
++    <string name="bundle_failure_title">Bundle import failed</string>
++    <string name="bundle_failure_unknown">The import stopped without an error message. Try selecting the bundle again.</string>
 +    <string name="bundle_failed">Bundle import failed: %1$s</string>
 +    <string name="bundle_ready">Ready to Boot</string>
 +    <string name="bundle_marker_failed">Could not save the boot state. Try again.</string>
 +    <string name="bundle_ready_detail">The pre-warmed iOS bundle is installed. Start iOS when you are ready.</string>
  </resources>
 diff --git a/app/src/dev/idroid/panel/DownloadService.java b/app/src/dev/idroid/panel/DownloadService.java
-index ec34968..950609e 100644
+index ec34968..5243f9c 100644
 --- a/app/src/dev/idroid/panel/DownloadService.java
 +++ b/app/src/dev/idroid/panel/DownloadService.java
 @@ -7,6 +7,7 @@ import android.app.NotificationChannel;
@@ -37,7 +39,7 @@ index ec34968..950609e 100644
  
  /**
   * The firmware's download (FirmwareDownload) and then its install (FirmwareInstall), in the
-@@ -30,10 +32,25 @@ import java.io.IOException;
+@@ -30,9 +32,67 @@ import java.io.IOException;
   */
  public final class DownloadService extends Service {
      static final String START = "dev.idroid.panel.download.START", PAUSE = "dev.idroid.panel.download.PAUSE";
@@ -45,25 +47,67 @@ index ec34968..950609e 100644
      private static final String CLEAN = "dev.idroid.panel.download.CLEAN";
      private static final String CHANNEL = "download";
      private static final int NOTIFICATION = 1;
- 
++    private static final String IMPORT_FAILURE_CHANNEL = "bundle-import-failures";
++    private static final int IMPORT_FAILURE_NOTIFICATION = 2;
++
 +    private static volatile BundleImport bundle;
 +    private static boolean bundleRun;
 +    private static String bundleError;
++    private static boolean bundleErrorAlert; // consumed by the setup screen on the main thread
 +    static boolean bundleRunning() { return bundleRun; }
 +    static String bundleError() { return bundleError; }
++
++    static boolean takeBundleErrorAlert() {
++        boolean pending = bundleErrorAlert;
++        bundleErrorAlert = false;
++        return pending;
++    }
++
++    static void reportBundleFailure(Context context, Exception error) {
++        Log.w("iDroid", "Bundle import failed", error);
++        String reason = error.getLocalizedMessage();
++        if (reason == null || reason.trim().isEmpty())
++            reason = context.getString(R.string.bundle_failure_unknown);
++        bundleError = reason;
++        bundleErrorAlert = true;
++
++        NotificationManager manager = context.getSystemService(NotificationManager.class);
++        if (!manager.areNotificationsEnabled()) return;
++        try {
++            manager.createNotificationChannel(new NotificationChannel(IMPORT_FAILURE_CHANNEL,
++                    context.getString(R.string.bundle_failure_title), NotificationManager.IMPORTANCE_HIGH));
++            PendingIntent open = PendingIntent.getActivity(context, IMPORT_FAILURE_NOTIFICATION,
++                    new Intent(context, SetupActivity.class)
++                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
++                    PendingIntent.FLAG_IMMUTABLE);
++            manager.notify(IMPORT_FAILURE_NOTIFICATION, new Notification.Builder(context, IMPORT_FAILURE_CHANNEL)
++                    .setSmallIcon(R.drawable.ic_launcher_monochrome)
++                    .setContentTitle(context.getString(R.string.bundle_failure_title))
++                    .setContentText(reason)
++                    .setStyle(new Notification.BigTextStyle().bigText(reason))
++                    .setVisibility(Notification.VISIBILITY_PRIVATE)
++                    .setAutoCancel(true)
++                    .setContentIntent(open)
++                    .build());
++        } catch (SecurityException e) {
++            // Notification permission may be revoked while the import is running.
++            Log.d("iDroid", "Unable to post the import failure notification", e);
++        }
++    }
 +
 +    static void startBundle(Context c, ClipData sources, boolean folder) {
 +        Intent intent = new Intent(c, DownloadService.class).setAction(IMPORT)
 +                .putExtra("bundleFolder", folder).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 +        intent.setClipData(sources);
 +        bundleError = null;
++        bundleErrorAlert = false;
++        c.getSystemService(NotificationManager.class).cancel(IMPORT_FAILURE_NOTIFICATION);
 +        c.startService(intent);
 +    }
-+
+ 
      private static FirmwareDownload running;  // main thread; also while the install runs
      private static volatile FirmwareInstall installing;
-     private static volatile boolean localRun;
-@@ -91,6 +108,12 @@ public final class DownloadService extends Service {
+@@ -91,6 +151,12 @@ public final class DownloadService extends Service {
      public int onStartCommand(Intent intent, int flags, int startId) {
          String action = intent == null ? null : intent.getAction();
          if (PAUSE.equals(action)) {
@@ -76,7 +120,7 @@ index ec34968..950609e 100644
              if (cleaning) return START_NOT_STICKY;
              if (localRun) { cancelled = true; if (installing != null) installing.stop(); return START_NOT_STICKY; }
              if (installing != null) return START_NOT_STICKY;  // it would start over: it goes on
-@@ -100,11 +123,13 @@ public final class DownloadService extends Service {
+@@ -100,11 +166,13 @@ public final class DownloadService extends Service {
          }
          final Uri local = intent == null ? null : intent.getData();
          final boolean cleanup = CLEAN.equals(action);
@@ -91,7 +135,7 @@ index ec34968..950609e 100644
          }
          try {
              // Name the manifest's type: some Android 17 phones take a foreground service started
-@@ -131,6 +156,26 @@ public final class DownloadService extends Service {
+@@ -131,6 +199,22 @@ public final class DownloadService extends Service {
                  if (cleanup) {
                      int notice = clearStaging(intent.getStringExtra("model"));
                      main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
@@ -107,18 +151,14 @@ index ec34968..950609e 100644
 +                        bundle = imp;
 +                        if (!cancelled) imp.run();
 +                    } catch (IOException | RuntimeException | InterruptedException e) {
-+                        Log.w("iDroid", "Bundle import failed", e);
 +                        main.post(() -> {
-+                            if (!cancelled) {
-+                                bundleError = getString(R.string.bundle_failed, e.getMessage());
-+                                Toast.makeText(this, bundleError, Toast.LENGTH_LONG).show();
-+                            }
++                            if (!cancelled) reportBundleFailure(this, e);
 +                        });
 +                    }
                  } else if (local != null) {
                      installing = new FirmwareInstall(this, local);
                      if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
-@@ -147,6 +192,8 @@ public final class DownloadService extends Service {
+@@ -147,6 +231,8 @@ public final class DownloadService extends Service {
                      main.removeCallbacks(update);
                      running = null;
                      installing = null;
@@ -127,7 +167,7 @@ index ec34968..950609e 100644
                      localRun = false;
                      cleaning = false;
                      if (wake.isHeld()) wake.release();
-@@ -172,6 +219,8 @@ public final class DownloadService extends Service {
+@@ -172,6 +258,8 @@ public final class DownloadService extends Service {
          main.removeCallbacks(update);
          stopForeground(STOP_FOREGROUND_REMOVE);
          stopSelf();
@@ -136,7 +176,7 @@ index ec34968..950609e 100644
          if (install != null) install.stop();
          if (download != null) download.stop();
      }
-@@ -210,6 +259,9 @@ public final class DownloadService extends Service {
+@@ -210,6 +298,9 @@ public final class DownloadService extends Service {
          if (cleaning) {
              text = getString(R.string.staging_working);
              permille = 0;
@@ -146,7 +186,7 @@ index ec34968..950609e 100644
          } else if (install) {
              FirmwareInstall.Status i = FirmwareInstall.status;
              permille = (int) (i.done * 1000 / FirmwareInstall.total());
-@@ -232,16 +284,16 @@ public final class DownloadService extends Service {
+@@ -232,16 +323,16 @@ public final class DownloadService extends Service {
          Notification.Builder b = new Notification.Builder(this, CHANNEL)
                  .setSmallIcon(R.drawable.ic_launcher_monochrome)
                  .setContentTitle(Device.current(this).words(getString(cleaning ? R.string.firmware_title
@@ -180,7 +220,7 @@ index 05c4c56..f3dfc3e 100644
          if (needsMacGuide(c)) return true;
          return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
 diff --git a/app/src/dev/idroid/panel/SetupActivity.java b/app/src/dev/idroid/panel/SetupActivity.java
-index fe7f996..b2fb201 100644
+index fe7f996..1aafa79 100644
 --- a/app/src/dev/idroid/panel/SetupActivity.java
 +++ b/app/src/dev/idroid/panel/SetupActivity.java
 @@ -4,6 +4,7 @@ package dev.idroid.panel;
@@ -267,16 +307,24 @@ index fe7f996..b2fb201 100644
          // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
          shownCleaning = DownloadService.cleaning();
          if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
-@@ -246,6 +275,8 @@ public final class SetupActivity extends Activity {
+@@ -246,6 +275,16 @@ public final class SetupActivity extends Activity {
              case FIRMWARE: firmware(); break;
              case FIRST_BOOT: firstBoot(); break;
          }
-+        if (shownBundleError != null && BundleImport.available(this))
-+            text(body, shownBundleError, 15, RED);
++        if (shownBundleError != null && BundleImport.available(this)) {
++            text(body, getString(R.string.bundle_failed, shownBundleError), 15, RED);
++            if (!isFinishing() && DownloadService.takeBundleErrorAlert()) {
++                new AlertDialog.Builder(this)
++                        .setTitle(R.string.bundle_failure_title)
++                        .setMessage(shownBundleError)
++                        .setPositiveButton(android.R.string.ok, null)
++                        .show();
++            }
++        }
          next.setAlpha(next.isEnabled() ? 1 : 0.4f);
      }
  
-@@ -268,6 +299,7 @@ public final class SetupActivity extends Activity {
+@@ -268,6 +307,7 @@ public final class SetupActivity extends Activity {
          // Until the switch is made the app is still the device before: Start waits for it, or
          // the steps that follow would be that one's.
          next.setEnabled(!switching);
@@ -284,7 +332,7 @@ index fe7f996..b2fb201 100644
      }
  
      /** One device of the welcome step's choice: its system, then its name and what it costs to have. */
-@@ -712,6 +744,7 @@ public final class SetupActivity extends Activity {
+@@ -712,6 +752,7 @@ public final class SetupActivity extends Activity {
                  break;
              }
          next.setEnabled(p != Setup.Phantom.ON);
@@ -292,7 +340,7 @@ index fe7f996..b2fb201 100644
      }
  
      /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
-@@ -766,6 +799,7 @@ public final class SetupActivity extends Activity {
+@@ -766,6 +807,7 @@ public final class SetupActivity extends Activity {
          Device device = Device.current(this);
          text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
          offerCleanup();
@@ -300,7 +348,7 @@ index fe7f996..b2fb201 100644
          if (DownloadService.localRunning()) {
              text(body, getString(R.string.local_install), 15, WHITE);
              progress = ui.progress(body, dp(20));
-@@ -863,9 +897,82 @@ public final class SetupActivity extends Activity {
+@@ -863,9 +905,83 @@ public final class SetupActivity extends Activity {
                  .show());
      }
  
@@ -349,7 +397,8 @@ index fe7f996..b2fb201 100644
 +            shownBundle = true;
 +            main.postDelayed(this::render, 100);
 +        } catch (RuntimeException e) {
-+            bundleNotice(R.string.bundle_picker_unavailable);
++            DownloadService.reportBundleFailure(this, e);
++            render();
 +        }
 +    }
 +
@@ -383,7 +432,7 @@ index fe7f996..b2fb201 100644
          if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
                  && !DownloadService.running() && !Kernel.hasFirmware(this)
                  && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
-@@ -915,13 +1022,23 @@ public final class SetupActivity extends Activity {
+@@ -915,13 +1031,23 @@ public final class SetupActivity extends Activity {
  
      private void firstBoot() {
          title.setText(words(getText(R.string.first_boot_title)));
