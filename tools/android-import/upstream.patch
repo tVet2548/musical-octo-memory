@@ -16,7 +16,7 @@ index f021e62..0e51a3e 100644
 +    <string name="bundle_ready_detail">The pre-warmed iOS bundle is installed. Start iOS when you are ready.</string>
  </resources>
 diff --git a/app/src/dev/idroid/panel/DownloadService.java b/app/src/dev/idroid/panel/DownloadService.java
-index ec34968..8ae5b57 100644
+index ec34968..6322edb 100644
 --- a/app/src/dev/idroid/panel/DownloadService.java
 +++ b/app/src/dev/idroid/panel/DownloadService.java
 @@ -30,10 +30,28 @@ import java.io.IOException;
@@ -76,7 +76,7 @@ index ec34968..8ae5b57 100644
          }
          try {
              // Name the manifest's type: some Android 17 phones take a foreground service started
-@@ -131,6 +157,17 @@ public final class DownloadService extends Service {
+@@ -131,6 +157,20 @@ public final class DownloadService extends Service {
                  if (cleanup) {
                      int notice = clearStaging(intent.getStringExtra("model"));
                      main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
@@ -88,13 +88,16 @@ index ec34968..8ae5b57 100644
 +                    } catch (IOException | RuntimeException | InterruptedException e) {
 +                        Log.w("iDroid", "Bundle import failed", e);
 +                        main.post(() -> {
-+                            if (!cancelled) bundleError = getString(R.string.bundle_failed, e.getMessage());
++                            if (!cancelled) {
++                                bundleError = getString(R.string.bundle_failed, e.getMessage());
++                                Toast.makeText(this, bundleError, Toast.LENGTH_LONG).show();
++                            }
 +                        });
 +                    }
                  } else if (local != null) {
                      installing = new FirmwareInstall(this, local);
                      if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
-@@ -147,6 +184,8 @@ public final class DownloadService extends Service {
+@@ -147,6 +187,8 @@ public final class DownloadService extends Service {
                      main.removeCallbacks(update);
                      running = null;
                      installing = null;
@@ -103,7 +106,7 @@ index ec34968..8ae5b57 100644
                      localRun = false;
                      cleaning = false;
                      if (wake.isHeld()) wake.release();
-@@ -172,6 +211,8 @@ public final class DownloadService extends Service {
+@@ -172,6 +214,8 @@ public final class DownloadService extends Service {
          main.removeCallbacks(update);
          stopForeground(STOP_FOREGROUND_REMOVE);
          stopSelf();
@@ -112,7 +115,7 @@ index ec34968..8ae5b57 100644
          if (install != null) install.stop();
          if (download != null) download.stop();
      }
-@@ -210,6 +251,9 @@ public final class DownloadService extends Service {
+@@ -210,6 +254,9 @@ public final class DownloadService extends Service {
          if (cleaning) {
              text = getString(R.string.staging_working);
              permille = 0;
@@ -122,7 +125,7 @@ index ec34968..8ae5b57 100644
          } else if (install) {
              FirmwareInstall.Status i = FirmwareInstall.status;
              permille = (int) (i.done * 1000 / FirmwareInstall.total());
-@@ -232,16 +276,16 @@ public final class DownloadService extends Service {
+@@ -232,16 +279,16 @@ public final class DownloadService extends Service {
          Notification.Builder b = new Notification.Builder(this, CHANNEL)
                  .setSmallIcon(R.drawable.ic_launcher_monochrome)
                  .setContentTitle(Device.current(this).words(getString(cleaning ? R.string.firmware_title
