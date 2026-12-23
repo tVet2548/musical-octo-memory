@@ -1,0 +1,376 @@
+diff --git a/app/res/values/strings.xml b/app/res/values/strings.xml
+index f021e62..0e51a3e 100644
+--- a/app/res/values/strings.xml
++++ b/app/res/values/strings.xml
+@@ -435,4 +435,12 @@
+     <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
+     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
+     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
++    <string name="bundle_open">Import Pre-warmed Bundle</string>
++    <string name="bundle_bad_selection">Choose idroid_a17_prewarmed.tar.zst or its first chunk (part000).</string>
++    <string name="bundle_pick_folder">Select the folder containing part000 to grant access to the other chunks.</string>
++    <string name="bundle_working">Verifying and importing the pre-warmed bundle…</string>
++    <string name="bundle_failed">Bundle import failed: %1$s</string>
++    <string name="bundle_ready">Ready to Boot</string>
++    <string name="bundle_marker_failed">Could not save the boot state. Try again.</string>
++    <string name="bundle_ready_detail">The pre-warmed iOS bundle is installed. Start iOS when you are ready.</string>
+ </resources>
+diff --git a/app/src/dev/idroid/panel/DownloadService.java b/app/src/dev/idroid/panel/DownloadService.java
+index ec34968..6322edb 100644
+--- a/app/src/dev/idroid/panel/DownloadService.java
++++ b/app/src/dev/idroid/panel/DownloadService.java
+@@ -30,10 +30,28 @@ import java.io.IOException;
+  */
+ public final class DownloadService extends Service {
+     static final String START = "dev.idroid.panel.download.START", PAUSE = "dev.idroid.panel.download.PAUSE";
++    private static final String IMPORT = "dev.idroid.panel.download.IMPORT";
+     private static final String CLEAN = "dev.idroid.panel.download.CLEAN";
+     private static final String CHANNEL = "download";
+     private static final int NOTIFICATION = 1;
+ 
++    private static volatile BundleImport bundle;
++    private static boolean bundleRun;
++    private static String bundleError;
++    static boolean bundleRunning() { return bundleRun; }
++    static String bundleError() { return bundleError; }
++
++    static void startBundle(Context c, Uri archive, Uri folder) {
++        Intent intent = new Intent(c, DownloadService.class).setAction(IMPORT).setData(archive)
++                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        if (folder != null) {
++            intent.setClipData(android.content.ClipData.newRawUri("Bundle folder", folder));
++            intent.putExtra("folder", folder);
++        }
++        bundleError = null;
++        c.startService(intent);
++    }
++
+     private static FirmwareDownload running;  // main thread; also while the install runs
+     private static volatile FirmwareInstall installing;
+     private static volatile boolean localRun;
+@@ -91,6 +109,12 @@ public final class DownloadService extends Service {
+     public int onStartCommand(Intent intent, int flags, int startId) {
+         String action = intent == null ? null : intent.getAction();
+         if (PAUSE.equals(action)) {
++            if (bundleRun) {
++                cancelled = true;
++                BundleImport imp = bundle;
++                if (imp != null) imp.stop();
++                return START_NOT_STICKY;
++            }
+             if (cleaning) return START_NOT_STICKY;
+             if (localRun) { cancelled = true; if (installing != null) installing.stop(); return START_NOT_STICKY; }
+             if (installing != null) return START_NOT_STICKY;  // it would start over: it goes on
+@@ -100,11 +124,13 @@ public final class DownloadService extends Service {
+         }
+         final Uri local = intent == null ? null : intent.getData();
+         final boolean cleanup = CLEAN.equals(action);
++        final boolean importBundle = IMPORT.equals(action);
+         if (cleanup) cleanupRequestedUntil = 0;
+         // The first foreground notification is built before the worker starts.
+         if (running == null) {
+             cleaning = cleanup;
+-            localRun = !cleanup && local != null;
++            bundleRun = importBundle;
++            localRun = !cleanup && !importBundle && local != null;
+         }
+         try {
+             // Name the manifest's type: some Android 17 phones take a foreground service started
+@@ -131,6 +157,20 @@ public final class DownloadService extends Service {
+                 if (cleanup) {
+                     int notice = clearStaging(intent.getStringExtra("model"));
+                     main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
++                } else if (importBundle) {
++                    BundleImport imp = new BundleImport(this, local, intent.getParcelableExtra("folder"));
++                    bundle = imp;
++                    try {
++                        if (!cancelled) imp.run();
++                    } catch (IOException | RuntimeException | InterruptedException e) {
++                        Log.w("iDroid", "Bundle import failed", e);
++                        main.post(() -> {
++                            if (!cancelled) {
++                                bundleError = getString(R.string.bundle_failed, e.getMessage());
++                                Toast.makeText(this, bundleError, Toast.LENGTH_LONG).show();
++                            }
++                        });
++                    }
+                 } else if (local != null) {
+                     installing = new FirmwareInstall(this, local);
+                     if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
+@@ -147,6 +187,8 @@ public final class DownloadService extends Service {
+                     main.removeCallbacks(update);
+                     running = null;
+                     installing = null;
++                    bundleRun = false;
++                    bundle = null;
+                     localRun = false;
+                     cleaning = false;
+                     if (wake.isHeld()) wake.release();
+@@ -172,6 +214,8 @@ public final class DownloadService extends Service {
+         main.removeCallbacks(update);
+         stopForeground(STOP_FOREGROUND_REMOVE);
+         stopSelf();
++        BundleImport imp = bundle;
++        if (imp != null) imp.stop();
+         if (install != null) install.stop();
+         if (download != null) download.stop();
+     }
+@@ -210,6 +254,9 @@ public final class DownloadService extends Service {
+         if (cleaning) {
+             text = getString(R.string.staging_working);
+             permille = 0;
++        } else if (bundleRun) {
++            text = getString(R.string.bundle_working);
++            permille = 0;
+         } else if (install) {
+             FirmwareInstall.Status i = FirmwareInstall.status;
+             permille = (int) (i.done * 1000 / FirmwareInstall.total());
+@@ -232,16 +279,16 @@ public final class DownloadService extends Service {
+         Notification.Builder b = new Notification.Builder(this, CHANNEL)
+                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                 .setContentTitle(Device.current(this).words(getString(cleaning ? R.string.firmware_title
+-                        : install || localRun ? R.string.notification_title_install : R.string.notification_title)))
++                        : install || localRun || bundleRun ? R.string.notification_title_install : R.string.notification_title)))
+                 .setContentText(text)
+-                .setProgress(1000, permille, cleaning)
++                .setProgress(1000, permille, cleaning || bundleRun)
+                 .setOngoing(true)
+                 .setOnlyAlertOnce(true)
+                 .setContentIntent(open);
+         if (!cleaning && (!install || localRun))
+             b.addAction(new Notification.Action.Builder(
+                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+-                    getString(localRun ? R.string.local_cancel : R.string.firmware_pause), pause).build());
++                    getString(localRun || bundleRun ? R.string.local_cancel : R.string.firmware_pause), pause).build());
+         return b.build();
+     }
+ 
+diff --git a/app/src/dev/idroid/panel/Setup.java b/app/src/dev/idroid/panel/Setup.java
+index 05c4c56..f3dfc3e 100644
+--- a/app/src/dev/idroid/panel/Setup.java
++++ b/app/src/dev/idroid/panel/Setup.java
+@@ -69,7 +69,7 @@ final class Setup {
+      * guide does, and the scripts that open the app expect iOS.
+      */
+     static boolean needed(Context c) {
+-        if (!Kernel.hasFirmware(c)) return true;
++        if (!Kernel.hasFirmware(c) || BundleImport.imported(c)) return true;
+         if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+         if (needsMacGuide(c)) return true;
+         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
+diff --git a/app/src/dev/idroid/panel/SetupActivity.java b/app/src/dev/idroid/panel/SetupActivity.java
+index fe7f996..192d7c7 100644
+--- a/app/src/dev/idroid/panel/SetupActivity.java
++++ b/app/src/dev/idroid/panel/SetupActivity.java
+@@ -44,6 +44,11 @@ public final class SetupActivity extends Activity {
+     /** Opens at the GPU step after a host startup failure (Kernel.gpuRequired). */
+     static final String GPU_STEP = "dev.idroid.panel.setup.GPU";
+ 
++    private static final int PICK_BUNDLE = 43, PICK_BUNDLE_FOLDER = 44;
++    private Uri bundlePart;
++    private boolean shownBundle;
++    private String shownBundleError;
++
+     private Ui ui;
+     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
+ 
+@@ -130,10 +135,13 @@ public final class SetupActivity extends Activity {
+         if (saved != null) {
+             step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
+             phantomCommands = saved.getBoolean("phantomCommands");
++            bundlePart = saved.getParcelable("bundlePart");
++            shownBundle = saved.getBoolean("shownBundle");
+         }
+         else if (DownloadService.cleaning())
+             step = getIntent().getBooleanExtra(FIRMWARE_STEP, false) ? Step.FIRMWARE : Step.DEVICE;
+         else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
++        else if (BundleImport.imported(this)) step = bundleReadyStep();
+         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
+         else if (bootRefused()) step = Step.GPU;
+         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
+@@ -143,6 +151,8 @@ public final class SetupActivity extends Activity {
+     @Override
+     protected void onSaveInstanceState(Bundle out) {
+         super.onSaveInstanceState(out);
++        out.putParcelable("bundlePart", bundlePart);
++        out.putBoolean("shownBundle", shownBundle);
+         out.putString("step", step.name());
+         out.putBoolean("phantomCommands", phantomCommands);
+     }
+@@ -183,7 +193,9 @@ public final class SetupActivity extends Activity {
+     private final Runnable tick = new Runnable() {
+         @Override
+         public void run() {
+-            if (shownCleaning != DownloadService.cleaning()
++            if (shownBundle != DownloadService.bundleRunning()
++                    || !java.util.Objects.equals(shownBundleError, DownloadService.bundleError())
++                    || shownCleaning != DownloadService.cleaning()
+                     || (!shownCleaning && DownloadService.running() && step != Step.FIRMWARE)
+                     || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())) {
+                 render();
+@@ -210,6 +222,24 @@ public final class SetupActivity extends Activity {
+     private void render() {
+         body.removeAllViews();
+         progress = null;
++        if (DownloadService.bundleRunning()) {
++            shownBundle = true;
++            title.setText(R.string.bundle_open);
++            text(body, getText(R.string.bundle_working), 16, WHITE);
++            ui.progress(body, dp(12)).setIndeterminate(true);
++            button(body, getString(R.string.local_cancel), v -> DownloadService.pause(this));
++            back.setEnabled(false);
++            next.setEnabled(false);
++            next.setAlpha(0.4f);
++            return;
++        }
++        if (shownBundle) {
++            shownBundle = false;
++            if (BundleImport.imported(this)) {
++                step = bundleReadyStep();
++            }
++        }
++        shownBundleError = DownloadService.bundleError();
+         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
+         shownCleaning = DownloadService.cleaning();
+         if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
+@@ -246,6 +276,8 @@ public final class SetupActivity extends Activity {
+             case FIRMWARE: firmware(); break;
+             case FIRST_BOOT: firstBoot(); break;
+         }
++        if (shownBundleError != null && BundleImport.available(this))
++            text(body, shownBundleError, 15, RED);
+         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
+     }
+ 
+@@ -268,6 +300,7 @@ public final class SetupActivity extends Activity {
+         // Until the switch is made the app is still the device before: Start waits for it, or
+         // the steps that follow would be that one's.
+         next.setEnabled(!switching);
++        offerBundle();
+     }
+ 
+     /** One device of the welcome step's choice: its system, then its name and what it costs to have. */
+@@ -712,6 +745,7 @@ public final class SetupActivity extends Activity {
+                 break;
+             }
+         next.setEnabled(p != Setup.Phantom.ON);
++        if (BundleImport.imported(this)) next.setOnClickListener(v -> go(Step.FIRST_BOOT));
+     }
+ 
+     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
+@@ -766,6 +800,7 @@ public final class SetupActivity extends Activity {
+         Device device = Device.current(this);
+         text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
+         offerCleanup();
++        offerBundle();
+         if (DownloadService.localRunning()) {
+             text(body, getString(R.string.local_install), 15, WHITE);
+             progress = ui.progress(body, dp(20));
+@@ -863,9 +898,69 @@ public final class SetupActivity extends Activity {
+                 .show());
+     }
+ 
++    private void offerBundle() {
++        if (switching || DownloadService.running() || DownloadService.cleaning() || !BundleImport.available(this)) return;
++        button(body, getString(R.string.bundle_open), v -> pickBundleDocument());
++    }
++
++    private void pickBundleDocument() {
++        try {
++            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
++                    .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
++                    PICK_BUNDLE);
++        } catch (RuntimeException e) {
++            bundleNotice(R.string.bundle_bad_selection);
++        }
++    }
++
++    private void bundleNotice(int message) {
++        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
++    }
++
++    private Step bundleReadyStep() {
++        Setup.CpuCheck cpu = Setup.checkCpu();
++        if (cpu.missingRequired != null || !Setup.kernelOk(cpu.pauth)) return Step.DEVICE;
++        if (!cpuAllowed() && !Boolean.FALSE.equals(cpuRendering())) return Step.GPU;
++        return Setup.phantom(this) == Setup.Phantom.ON ? Step.BACKGROUND : Step.FIRST_BOOT;
++    }
++
++    private void startBundle(Uri archive, Uri folder) {
++        if (!BundleImport.available(this) || DownloadService.running() || DownloadService.cleaning()) return;
++        try {
++            DownloadService.startBundle(this, archive, folder);
++            shownBundle = true;
++            main.postDelayed(this::render, 100);
++        } catch (RuntimeException e) {
++            bundleNotice(R.string.bundle_bad_selection);
++        }
++    }
++
+     @Override
+     protected void onActivityResult(int request, int result, Intent data) {
+         super.onActivityResult(request, result, data);
++        if (request == PICK_BUNDLE || request == PICK_BUNDLE_FOLDER) {
++            Uri picked = result == RESULT_OK && data != null ? data.getData() : null;
++            if (request == PICK_BUNDLE_FOLDER) {
++                Uri part = bundlePart;
++                bundlePart = null;
++                if (part != null && picked != null) startBundle(part, picked);
++            } else if (picked != null) {
++                try {
++                    String name = BundleImport.displayName(getContentResolver(), picked);
++                    if (BundleImport.ARCHIVE.equals(name)) startBundle(picked, null);
++                    else if ((BundleImport.PART + "000").equals(name)) {
++                        bundlePart = picked;
++                        bundleNotice(R.string.bundle_pick_folder);
++                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
++                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_BUNDLE_FOLDER);
++                    } else bundleNotice(R.string.bundle_bad_selection);
++                } catch (RuntimeException e) {
++                    bundlePart = null;
++                    bundleNotice(R.string.bundle_bad_selection);
++                }
++            }
++            return;
++        }
+         if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
+                 && !DownloadService.running() && !Kernel.hasFirmware(this)
+                 && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
+@@ -915,13 +1010,23 @@ public final class SetupActivity extends Activity {
+ 
+     private void firstBoot() {
+         title.setText(words(getText(R.string.first_boot_title)));
++        boolean imported = BundleImport.imported(this);
++        if (imported) title.setText(R.string.bundle_ready);
+         boolean mac = Device.current(this) == Device.MAC;
+-        text(body, getText(mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
++        text(body, getText(imported ? R.string.bundle_ready_detail : mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
+         boolean firmware = Kernel.hasFirmware(this);
+         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
+         next.setText(words(getText(R.string.first_boot_start)));
+         next.setEnabled(firmware);
+         next.setOnClickListener(v -> {
++            if (imported && Setup.phantom(this) == Setup.Phantom.ON) {
++                go(Step.BACKGROUND);
++                return;
++            }
++            if (imported && !BundleImport.clearReady(this)) {
++                text(body, getString(R.string.bundle_marker_failed), 15, RED);
++                return;
++            }
+             Setup.markDone(this);
+             startActivity(new Intent(this, MainActivity.class));
+             finish();
+diff --git a/tools/fwprep/main.go b/tools/fwprep/main.go
+index 85a466d..5b52097 100644
+--- a/tools/fwprep/main.go
++++ b/tools/fwprep/main.go
+@@ -40,6 +40,8 @@ func main() {
+ 	}
+ 	var err error
+ 	switch os.Args[1] {
++	case "import-bundle":
++		err = importBundleCmd(os.Args[2:])
+ 	case "install":
+ 		err = install(os.Args[2:])
+ 	case "ls":
