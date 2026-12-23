@@ -22,23 +22,40 @@ case ${1:-} in
         cd build/release
         sha256sum -c SHA256SUMS.txt
         exit ;;
+    import-check)
+        # Replay the APK helper's verify and extract passes on the actual ARM64 bundle.
+        # This tests the native import engine, not Android Uri grants or SELinux.
+        exec > >(tee build/artifacts/import.log) 2>&1
+        stage=$(mktemp -d "$PWD/build/.import-check.XXXXXXXX")
+        trap 'chmod -R u+rwX "$stage"; rm -rf -- "$stage"' EXIT
+        fwprep="$PWD/$up/build/host/fwprep"
+        parts=(build/release/idroid_a17_prewarmed.tar.zst.part*)
+        args=(import-bundle -version 27.2.1 -build 24B156)
+        cat -- "${parts[@]}" | "$fwprep" "${args[@]}"
+        cat -- "${parts[@]}" | "$fwprep" "${args[@]}" -stage "$stage"
+        for file in sbin/launchd System/Library/CoreServices/SystemVersion.plist \
+                    private/var/mobile/Library/SpringBoard/IconState.plist; do
+            cmp "build/rootfs/$file" "$stage/rootfs/$file"
+        done
+        echo 'Real prewarm bundle verified and extracted; restored launchd, SystemVersion and IconState match.'
+        exit ;;
     linux|android) ;;
-    *) echo "Usage: $0 android|linux|prepare|pack" >&2; exit 2 ;;
+    *) echo "Usage: $0 android|linux|prepare|pack|import-check" >&2; exit 2 ;;
 esac
 git init -q "$up"
 git -C "$up" fetch --depth=1 https://github.com/tiann/iDroid.git "$rev"
 git -C "$up" checkout --detach "$rev"
+overlay="$PWD/tools/android-import/upstream.patch"
+if ! git -C "$up" apply --reverse --check "$overlay" 2>/dev/null; then
+    git -C "$up" apply "$overlay"
+fi
+cp -R tools/android-import/files/. "$up/"
 tools/01_fetch_ipsw.py --metadata
 sudo apt-get update -qq
 sudo apt-get install -y ninja-build
 case $1 in
 android)
     sudo apt-get install -y patch zlib1g-dev zstd
-    overlay="$PWD/tools/android-import/upstream.patch"
-    if ! git -C "$up" apply --reverse --check "$overlay" 2>/dev/null; then
-        git -C "$up" apply "$overlay"
-    fi
-    cp -R tools/android-import/files/. "$up/"
     "$up/scripts/build-fwprep.sh" host
     python3 tools/android-import/test_bundle.py "$up/build/host/fwprep"
     cd "$up"
@@ -53,7 +70,7 @@ linux)
         # Only the disposable Linux runner needs room for a full local IPSW.
         sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc /usr/local/.ghcup
     fi
-    sudo apt-get install -y patch zlib1g-dev g++-14 xvfb xauth xdotool imagemagick python3-pil.imagetk python3-tk mesa-vulkan-drivers aria2 zstd
+    sudo apt-get install -y patch zlib1g-dev g++-14 xvfb xauth xdotool imagemagick python3-pil.imagetk python3-tk tesseract-ocr-eng tesseract-ocr mesa-vulkan-drivers aria2 zstd
     CXX=g++-14 cmake -S "$up" -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
     cmake --build build --target ikernel
     "$up/scripts/build-fwprep.sh" host

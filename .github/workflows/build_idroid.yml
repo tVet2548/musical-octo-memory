@@ -57,6 +57,14 @@ jobs:
           if-no-files-found: warn
       - name: Package post-boot volumes and check part hashes
         run: tools/ci.sh pack
+      - name: Verify and extract the real archive with the APK import engine
+        run: tools/ci.sh import-check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: import-result
+          path: build/artifacts/import.log
+          if-no-files-found: ignore
       - if: inputs.prewarm && github.event.repository.private
         uses: actions/upload-artifact@v4
         with:

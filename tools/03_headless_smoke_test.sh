@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/artifacts/screenshots
-rm -f build/artifacts/screenshots/frame_*.png
+rm -f build/artifacts/screenshots/{frame_*,touch-*}.png
 exec > >(tee build/artifacts/fps_boot.log) 2>&1
 
 [[ $(uname -m) == aarch64 ]] || { echo "Native ARM64 Linux required"; exit 1; }
@@ -17,16 +17,6 @@ done
 sha256sum build/ikernel build/rootfs/sbin/launchd
 git -C sandbox/iDroid rev-parse HEAD
 
-# Only dynamically linked Linux probes can consume this profile.
-if [[ -d build/spoof_fs ]]; then
-    for name in proc/cpuinfo proc/version proc/sys/kernel/osrelease system/build.prop; do
-        test -s "build/spoof_fs/$name"
-    done
-    grep -Fx 'ro.product.model=SM-A176B' build/spoof_fs/system/build.prop
-    test -s build/libspoof_a17.so
-    LD_PRELOAD="$PWD/build/libspoof_a17.so" uname -rm
-fi
-
 # A guest can start new sessions, so killing the launchd process group alone
 # is insufficient. Stop its entire scope before releasing the root to tar.
 unit="idroid-$(cat /proc/sys/kernel/random/uuid).scope"
@@ -37,7 +27,7 @@ stop_guest() {
 }
 trap stop_guest EXIT
 sudo systemd-run --scope --unit="$unit" -p MemoryMax=4500M -p CPUQuota=400% \
-    sudo -u "$(id -un)" env PYTHONPATH="$PWD/sandbox/iDroid/tools" \
+    sudo -u "$(id -un)" env PYTHONPATH="$PWD/sandbox/iDroid/tools:$PWD/tools" \
     xvfb-run -n 99 -s '-screen 0 1080x2340x24 -nolisten tcp' \
     /usr/bin/python3 -u - <<'PY'
 import os
@@ -50,7 +40,8 @@ import tempfile
 import time
 import tkinter as tk
 
-from PIL import Image, ImageChops, ImageTk
+from PIL import Image, ImageTk
+from guest_touch import labels, home_settings, settings_open
 import panel
 
 kernel = Path("build/ikernel").resolve()
@@ -92,106 +83,88 @@ def content(image):
     return max(sample.convert("L").histogram()) < 0.95 * sample.width * sample.height
 
 
-def swipe():
-    # Keep feeding Tk while xdotool generates intermediate motion samples.
-    cmd = ["xdotool", "mousemove", "540", "1800", "mousedown", "1"]
-    for y in range(1740, 599, -60):
-        cmd.extend(["sleep", "0.016", "mousemove", "540", str(y)])
-    with sp.Popen(cmd + ["mouseup", "1"]) as sender:
-        limit = clock() + 5
-        while sender.poll() is None:
-            window.update()
-            if clock() >= limit:
-                sender.kill()
-                sys.exit("Input injection timed out")
-            time.sleep(.005)
-        window.update()
-        if sender.returncode:
-            sys.exit("Input injection failed")
-
-
 def capture():
     frames = panel.Frames(link)
     frames.start()
-    touches = []
-
-    def touch(event, phase):
-        panel.touch(link, phase, event.x / 1080, event.y / 2340)
-        touches.append(phase)
-
-    for phase, event in enumerate(("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>")):
-        window.bind(event, lambda e, p=phase: touch(e, p))
-
     shown = 0
+    deadline = boot + 600
+    next_scan = boot
     ready = None
-    index = 1
-    next_probe = next_log = boot
-    responded = False
+    index = 0
+    clicked_at = None
     while True:
         healthy()
-        window.update()
         if frames.closed:
             sys.exit(frames.close_reason or "Panel reader stopped")
+        window.update()
         with frames.cond:
             current, count = frames.last, frames.count
-        if shown < count:
+        now = clock()
+        if current is None:
+            if now >= boot + 120:
+                sys.exit("No guest frames within 120s")
+        else:
             w, h, seq, rgba = current
-            frame = Image.frombytes("RGBA", (w, h), rgba).convert("RGB")
-            shown = count
-            if ready is not None:
-                screen.image = ImageTk.PhotoImage(frame.resize((1080, 2340)))
+            if (w, h) != (1080, 2340):
+                sys.exit(f"Unexpected native guest panel size {w}x{h}")
+            if shown != count:
+                shown = count
+                frame = Image.frombytes("RGBA", (w, h), rgba).convert("RGB")
+                screen.image = ImageTk.PhotoImage(frame)
                 screen.configure(image=screen.image)
                 window.update()
-                if index == 4 and not responded:
-                    # Home may settle back to the original page. Inspect the
-                    # motion between captures, excluding the status bar clock.
-                    diff = ImageChops.difference(before, frame.resize((108, 234)))
-                    hist = diff.crop((0, 24, 108, 210)).convert("L").histogram()
-                    responded = sum(hist[16:]) > 200
-        now = clock()
-        if ready is None:
-            if now >= next_probe:
-                next_probe = now + .5
-                pid = springboard()
-                warm = icons.is_file() and icons.stat().st_size > 0
-                if now >= next_log:
-                    next_log = now + 10
-                    print(f"Boot +{now-boot:.1f}s: SpringBoard={pid}, IconState={warm}, frames={shown}")
-                if not shown and now >= boot + 120:
-                    sys.exit("No guest frames within 120s")
-                if now >= boot + 600:
-                    sys.exit("Home Screen not ready within 10 minutes")
-                if shown and pid and warm and content(frame):
-                    print(f"SpringBoard pid={pid}, panel {w}x{h}, seq={seq}")
-                    ready = now
-                    shown = 0  # paint this frame even if the display is now static
-            time.sleep(.05)
-            continue
-        if now >= ready + 3 + 4 * (index - 1):
-            if springboard() != pid:
-                sys.exit("SpringBoard exited or restarted")
-            path = f"build/artifacts/screenshots/frame_{index:02}.png"
-            print(f"{path}: panel seq={seq}, frames={shown}, avg fps={shown/(now-boot):.2f}")
-            sp.run(["import", "-window", "root", "-display", ":99", path], check=True, timeout=10)
-            with Image.open(path) as shot:
-                if not content(shot):
-                    sys.exit(f"Blank or nearly uniform guest frame: {path}")
-            if index == 3:
-                before = frame.resize((108, 234))
-                swipe()
-            if index == 5 and (touches[:2] != [0, 1] or touches[-1] != 2 or not responded):
-                sys.exit("No visible swipe response")
-            if index == 5:
-                healthy()
-                return
-            index += 1
-        time.sleep(.025)
+
+            if now >= next_scan:
+                next_scan = now + 3
+                if ready is None:
+                    pid = springboard()
+                    warm = icons.is_file() and icons.stat().st_size > 0
+                    if pid and warm and content(frame):
+                        target = home_settings(labels(frame))
+                        if target:
+                            ready = now
+                            print(f"Home Screen PID={pid}, native panel={w}x{h}, seq={seq} at +{now-boot:.1f}s")
+                elif clicked_at is not None and seq != clicked_seq:
+                    if settings_open(labels(frame)):
+                        if springboard() != pid:
+                            sys.exit("SpringBoard restarted during touch verification")
+                        frame.save("build/artifacts/screenshots/touch-settings.png")
+                        print(f"Touch PASS: Settings controls appeared after tapping its Home Screen icon, seq={seq}")
+                        return
+                print(f"Boot +{now-boot:.1f}s: frames={shown}, ready={ready is not None}, tapped={clicked_at is not None}")
+
+            if ready is not None and index < 5 and now >= ready + 3 + 4 * index:
+                if springboard() != pid or not content(frame):
+                    sys.exit("SpringBoard restarted or stopped drawing")
+                index += 1
+                name = f"build/artifacts/screenshots/frame_{index:02}.png"
+                frame.save(name)
+                print(f"{name}: panel seq={seq}")
+            elif index == 5 and clicked_at is None:
+                words = labels(frame)
+                target = home_settings(words)
+                if not target or settings_open(words):
+                    sys.exit("Home Screen no longer visible before touch")
+                frame.save("build/artifacts/screenshots/touch-home.png")
+                x, y = target
+                clicked_at, clicked_seq = clock(), seq
+                panel.touch(link, 0, x / w, y / h)
+                time.sleep(.12)
+                panel.touch(link, 2, x / w, y / h)
+                print(f"Tapped Settings at ({x:.0f}, {y:.0f}) on guest panel seq={seq}")
+
+        if clicked_at is not None and now >= clicked_at + 90:
+            frame.save("build/artifacts/screenshots/touch-timeout.png")
+            sys.exit("Settings controls did not appear after the touch")
+        if ready is None and now >= deadline:
+            sys.exit("Home Screen not ready within 10 minutes")
+        time.sleep(.04)
 
 
 with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as link:
     address = tmp + "/panel"
     boot = clock()
-    guest = sp.Popen([kernel, "--root", root, "--panel-socket", address, "--refresh", "60", "/sbin/launchd"],
+    guest = sp.Popen([kernel, "--root", root, "--panel-socket", address, "--phone-display", "1080x2340@3", "--refresh", "90", "/sbin/launchd"],
                      start_new_session=True, stdin=sp.DEVNULL)
     try:
         while True:
