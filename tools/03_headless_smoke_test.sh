@@ -120,6 +120,7 @@ def capture():
                     pid = springboard()
                     warm = icons.is_file() and icons.stat().st_size > 0
                     if pid and warm and content(frame):
+                        frame.save("build/artifacts/screenshots/touch-readiness.png")
                         target = home_settings(labels(frame))
                         if target:
                             ready = now
@@ -144,7 +145,10 @@ def capture():
                 words = labels(frame)
                 target = home_settings(words)
                 if not target or settings_open(words):
-                    sys.exit("Home Screen no longer visible before touch")
+                    if now >= ready + 60:
+                        sys.exit("Home Screen no longer visible before touch")
+                    time.sleep(.5)
+                    continue
                 frame.save("build/artifacts/screenshots/touch-home.png")
                 x, y = target
                 clicked_at, clicked_seq = clock(), seq
