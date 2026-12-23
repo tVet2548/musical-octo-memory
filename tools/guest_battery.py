@@ -10,6 +10,12 @@ def full_report():
     return struct.pack("<4s9i", b"IDBT", 100, 5, 1, 1, 250, 4200, 0, -1, -1)
 
 
+def control_center_status(image):
+    # The percentage sits below Control Center's edit and power buttons.
+    w, h = image.size
+    return image.crop((round(w * .53), round(h * .101), round(w * .82), round(h * .143)))
+
+
 def shows_full_charge(words):
     # Only examine the Control Center status area, never e.g. a widget's text.
     if any(y < 240 for _, y in words.get("100%", ())):

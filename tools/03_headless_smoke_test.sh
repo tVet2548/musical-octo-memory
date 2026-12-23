@@ -43,7 +43,7 @@ import tkinter as tk
 
 from PIL import Image, ImageTk
 from guest_touch import labels, home_settings, settings_open
-from guest_battery import full_report, shows_full_charge
+from guest_battery import control_center_status, full_report, shows_full_charge
 import panel
 
 kernel = Path("build/ikernel").resolve()
@@ -118,7 +118,7 @@ def verify_battery(frames, before):
         if current and current[2] != last_seq:
             w, h, last_seq, rgba = current
             image = Image.frombytes("RGBA", (w, h), rgba).convert("RGB")
-            status = image.crop((0, 0, w, 320))
+            status = control_center_status(image)
             image.save("build/artifacts/screenshots/battery-control-center.png")
             if shows_full_charge(labels(status)):
                 print(f"Battery PASS: iOS Control Center reports 100%, seq={last_seq}")
