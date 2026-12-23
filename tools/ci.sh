@@ -31,6 +31,14 @@ sudo apt-get update -qq
 sudo apt-get install -y ninja-build
 case $1 in
 android)
+    sudo apt-get install -y patch zlib1g-dev zstd
+    overlay="$PWD/tools/android-import/upstream.patch"
+    if ! git -C "$up" apply --reverse --check "$overlay" 2>/dev/null; then
+        git -C "$up" apply "$overlay"
+    fi
+    cp -R tools/android-import/files/. "$up/"
+    "$up/scripts/build-fwprep.sh" host
+    python3 tools/android-import/test_bundle.py "$up/build/host/fwprep"
     cd "$up"
     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;29.0.14206865'
     export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
