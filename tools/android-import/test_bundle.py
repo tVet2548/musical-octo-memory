@@ -88,7 +88,7 @@ def main():
             ["strace", "-f", "-e", "trace=linkat", "-e", "inject=linkat:error=ENOSPC",
              *args, "-stage", refused_stage], input=archive, capture_output=True,
         )
-        assert refused.returncode != 0 and os.strerror(errno.ENOSPC).encode() in refused.stdout
+        assert refused.returncode != 0 and os.strerror(errno.ENOSPC).lower().encode() in refused.stdout.lower(), refused
 
         def rejected(data, message, command=args):
             outcome = subprocess.run(command, input=data, capture_output=True)
