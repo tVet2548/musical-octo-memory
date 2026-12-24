@@ -206,6 +206,63 @@ index ec34968..5243f9c 100644
          return b.build();
      }
  
+diff --git a/app/src/dev/idroid/panel/Kernel.java b/app/src/dev/idroid/panel/Kernel.java
+index c2963ff..35563e6 100644
+--- a/app/src/dev/idroid/panel/Kernel.java
++++ b/app/src/dev/idroid/panel/Kernel.java
+@@ -197,6 +197,16 @@ final class Kernel {
+             MouseState.bootArguments(cmd, Mouse.devices());
+             Gamepad.bootArguments(cmd);
+         }
++        // Old prewarm bundles contain the guest files but omit the sibling APFS image.
++        // Recreate it with the same formatter as a normal phone install.
++        if (device == Device.PHONE) {
++            try {
++                ensurePhoneBootDisk(c, home, ikernel);
++            } catch (IOException | InterruptedException e) {
++                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
++                return launchFailed(c, boot, "Could not prepare the iOS boot disk (see fwprep.log)", e);
++            }
++        }
+         // Read once so a change during startup takes effect on the next boot.
+         File root = new File(home, "root");
+         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+@@ -413,6 +423,35 @@ final class Kernel {
+         return command;
+     }
+ 
++    private static void ensurePhoneBootDisk(Context c, File home, String ikernel)
++            throws IOException, InterruptedException {
++        File image = new File(home, "disks/disk0s1");
++        if (image.isFile() && image.length() > 0) return;
++        Process formatter = new ProcessBuilder(c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so",
++                "boot-disk", "-root", new File(home, "root").getPath(), "-ikernel", ikernel)
++                .directory(home)
++                .redirectErrorStream(true)
++                .redirectOutput(new File(home, "fwprep.log"))
++                .start();
++        try {
++            if (!formatter.waitFor(2, java.util.concurrent.TimeUnit.MINUTES))
++                throw new IOException("Timed out preparing the iOS boot disk");
++            if (formatter.exitValue() != 0)
++                throw new IOException("iOS disk formatter exited with " + formatter.exitValue());
++        } finally {
++            if (formatter.isAlive()) {
++                formatter.destroyForcibly();
++                // makeDisk may have been interrupted after creating its sparse placeholder.
++                // This boot only reformats a missing or empty image.
++                try {
++                    formatter.waitFor();
++                } finally {
++                    if (!image.delete() && image.exists()) Log.w(TAG, "Could not clean up " + image);
++                }
++            }
++        }
++    }
++
+     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+         synchronized (boot) { boot.failed = true; }
+         ExitReport.save(c, 0, 0, 0);
 diff --git a/app/src/dev/idroid/panel/Setup.java b/app/src/dev/idroid/panel/Setup.java
 index 05c4c56..f3dfc3e 100644
 --- a/app/src/dev/idroid/panel/Setup.java
@@ -458,13 +515,15 @@ index fe7f996..1aafa79 100644
              startActivity(new Intent(this, MainActivity.class));
              finish();
 diff --git a/tools/fwprep/main.go b/tools/fwprep/main.go
-index 85a466d..5b52097 100644
+index 85a466d..c85a82c 100644
 --- a/tools/fwprep/main.go
 +++ b/tools/fwprep/main.go
-@@ -40,6 +40,8 @@ func main() {
+@@ -40,6 +40,10 @@ func main() {
  	}
  	var err error
  	switch os.Args[1] {
++	case "boot-disk":
++		err = bootDiskCmd(os.Args[2:])
 +	case "import-bundle":
 +		err = importBundleCmd(os.Args[2:])
  	case "install":

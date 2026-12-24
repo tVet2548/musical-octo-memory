@@ -41,6 +41,11 @@ case ${1:-} in
         python3 tools/wallpaper_catalog.py "$stage/rootfs" > "$stage/wallpapers.json"
         cmp build/artifacts/wallpapers.json "$stage/wallpapers.json"
         echo 'All eight wallpaper designs and their assets survived archive import.'
+        # Like an Android import, this starts with no disk image beside the root.
+        test ! -e "$stage/disks/disk0s1"
+        "$fwprep" boot-disk -root "$stage/rootfs" -ikernel "$PWD/build/ikernel"
+        IDROID_SMOKE_ROOT="$stage/rootfs" IDROID_SMOKE_ARTIFACTS=build/artifacts/imported \
+            tools/03_headless_smoke_test.sh
         exit ;;
     linux|android) ;;
     *) echo "Usage: $0 android|linux|prepare|pack|import-check" >&2; exit 2 ;;

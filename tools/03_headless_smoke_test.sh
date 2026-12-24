@@ -3,18 +3,20 @@
 # Boot the prepared iPhone guest and mirror ikernel's CPU panel to X11.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p build/artifacts/screenshots
-rm -f build/artifacts/screenshots/{frame_*,touch-*,battery-*}.png
-exec > >(tee build/artifacts/fps_boot.log) 2>&1
+root=${IDROID_SMOKE_ROOT:-build/rootfs}
+artifacts=${IDROID_SMOKE_ARTIFACTS:-build/artifacts}
+mkdir -p "$artifacts/screenshots"
+rm -f "$artifacts"/screenshots/{frame_*,touch-*,battery-*}.png
+exec > >(tee "$artifacts/fps_boot.log") 2>&1
 
 [[ $(uname -m) == aarch64 ]] || { echo "Native ARM64 Linux required"; exit 1; }
 [[ -x build/ikernel && ${IKERNEL:-build/ikernel} -ef build/ikernel ]] ||
     { echo "Expected the Linux ikernel built by CMake"; exit 1; }
 for path in .system-volume private/var/.data-volume sbin/launchd \
     System/Library/CoreServices/SpringBoard.app/SpringBoard; do
-    [[ -f build/rootfs/$path ]] || { echo "Missing guest file: $path"; exit 1; }
+    [[ -f $root/$path ]] || { echo "Missing guest file: $path"; exit 1; }
 done
-sha256sum build/ikernel build/rootfs/sbin/launchd
+sha256sum build/ikernel "$root/sbin/launchd"
 git -C sandbox/iDroid rev-parse HEAD
 
 # A guest can start new sessions, so killing the launchd process group alone
@@ -28,6 +30,7 @@ stop_guest() {
 trap stop_guest EXIT
 sudo systemd-run --scope --unit="$unit" -p MemoryMax=4500M -p CPUQuota=400% \
     sudo -u "$(id -un)" env IDROID_SMOKE_BATTERY_100="${IDROID_SMOKE_BATTERY_100:-0}" \
+    IDROID_SMOKE_ROOT="$root" IDROID_SMOKE_ARTIFACTS="$artifacts" \
     PYTHONPATH="$PWD/sandbox/iDroid/tools:$PWD/tools" \
     xvfb-run -n 99 -s '-screen 0 1080x2340x24 -nolisten tcp' \
     /usr/bin/python3 -u - <<'PY'
@@ -47,7 +50,8 @@ from guest_battery import control_center_status, full_report, shows_full_charge
 import panel
 
 kernel = Path("build/ikernel").resolve()
-root = Path("build/rootfs").resolve()
+root = Path(os.environ["IDROID_SMOKE_ROOT"]).resolve()
+screens = Path(os.environ["IDROID_SMOKE_ARTIFACTS"]) / "screenshots"
 icons = root / "private/var/mobile/Library/SpringBoard/IconState.plist"
 scope = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1].lstrip("/")
 clock = time.monotonic
@@ -119,7 +123,7 @@ def verify_battery(frames, before):
             w, h, last_seq, rgba = current
             image = Image.frombytes("RGBA", (w, h), rgba).convert("RGB")
             status = control_center_status(image)
-            image.save("build/artifacts/screenshots/battery-control-center.png")
+            image.save(screens / "battery-control-center.png")
             if shows_full_charge(labels(status)):
                 print(f"Battery PASS: iOS Control Center reports 100%, seq={last_seq}")
                 return
@@ -164,7 +168,7 @@ def capture():
                     pid = springboard()
                     warm = icons.is_file() and icons.stat().st_size > 0
                     if pid and warm and content(frame):
-                        frame.save("build/artifacts/screenshots/touch-readiness.png")
+                        frame.save(screens / "touch-readiness.png")
                         target = home_settings(labels(frame))
                         if target:
                             ready = now
@@ -173,7 +177,7 @@ def capture():
                     if settings_open(labels(frame)):
                         if springboard() != pid:
                             sys.exit("SpringBoard restarted during touch verification")
-                        frame.save("build/artifacts/screenshots/touch-settings.png")
+                        frame.save(screens / "touch-settings.png")
                         print(f"Touch PASS: Settings controls appeared after tapping its Home Screen icon, seq={seq}")
                         if battery_test:
                             verify_battery(frames, seq)
@@ -184,7 +188,7 @@ def capture():
                 if springboard() != pid or not content(frame):
                     sys.exit("SpringBoard restarted or stopped drawing")
                 index += 1
-                name = f"build/artifacts/screenshots/frame_{index:02}.png"
+                name = screens / f"frame_{index:02}.png"
                 frame.save(name)
                 print(f"{name}: panel seq={seq}")
             elif index == 5 and clicked_at is None:
@@ -195,7 +199,7 @@ def capture():
                         sys.exit("Home Screen no longer visible before touch")
                     time.sleep(.5)
                     continue
-                frame.save("build/artifacts/screenshots/touch-home.png")
+                frame.save(screens / "touch-home.png")
                 x, y = target
                 clicked_at, clicked_seq = clock(), seq
                 panel.touch(link, 0, x / w, y / h)
@@ -204,7 +208,7 @@ def capture():
                 print(f"Tapped Settings at ({x:.0f}, {y:.0f}) on guest panel seq={seq}")
 
         if clicked_at is not None and now >= clicked_at + 90:
-            frame.save("build/artifacts/screenshots/touch-timeout.png")
+            frame.save(screens / "touch-timeout.png")
             sys.exit("Settings controls did not appear after the touch")
         if ready is None and now >= deadline:
             sys.exit("Home Screen not ready within 10 minutes")
@@ -242,4 +246,4 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as link
 PY
 stop_guest
 trap - EXIT
-sync -f build/rootfs
+sync -f "$root"

@@ -90,6 +90,25 @@ def main():
         )
         assert refused.returncode != 0 and os.strerror(errno.ENOSPC).lower().encode() in refused.stdout.lower(), refused
 
+        # Exercise the device's boot-disk command after import with no sibling disk.
+        (dst / "sbin/newfs_apfs").touch()
+        ikernel = work / "formatter-fixture"
+        ikernel.write_text("#!/bin/sh\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc status=none\n")
+        ikernel.chmod(0o700)
+        disk_args = [fwprep, "boot-disk", "-root", dst, "-ikernel", ikernel]
+        subprocess.run(disk_args, check=True)
+        image = stage / "disks/disk0s1"
+        with image.open("rb") as stream:
+            stream.seek(32)
+            assert stream.read(4) == b"NXSB"
+        ikernel.unlink()
+        subprocess.run(disk_args, check=True)  # Existing formatted disk is reused.
+        with image.open("r+b") as stream:
+            stream.seek(32)
+            stream.write(b"FAIL")
+        result = subprocess.run(disk_args, capture_output=True)
+        assert result.returncode != 0 and b"no APFS superblock" in result.stdout, result
+
         def rejected(data, message, command=args):
             outcome = subprocess.run(command, input=data, capture_output=True)
             assert outcome.returncode != 0 and message in outcome.stderr, outcome

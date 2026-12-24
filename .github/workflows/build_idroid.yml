@@ -61,11 +61,16 @@ jobs:
           if-no-files-found: warn
       - name: Package post-boot volumes and check part hashes
         run: tools/ci.sh pack
-      - name: Verify and extract the real archive with the APK import engine
+      - name: Extract and boot the imported archive with a fresh APFS disk
         run: tools/ci.sh import-check
       - uses: actions/upload-artifact@v4
         if: always() && (github.event_name == 'push' || inputs.upload)
-        with: {name: import-result, path: build/artifacts/import.log, if-no-files-found: ignore}
+        with:
+          name: import-result
+          path: |
+            build/artifacts/import.log
+            build/artifacts/imported/
+          if-no-files-found: ignore
       - name: Fetch verified APK for Gofile
         if: github.event_name == 'workflow_dispatch' && inputs.upload
         uses: actions/download-artifact@v7
