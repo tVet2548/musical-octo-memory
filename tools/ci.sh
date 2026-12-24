@@ -58,7 +58,7 @@ sudo apt-get update -qq
 sudo apt-get install -y ninja-build
 case $1 in
 android)
-    sudo apt-get install -y patch zlib1g-dev zstd
+    sudo apt-get install -y patch zlib1g-dev zstd strace
     "$up/scripts/build-fwprep.sh" host
     python3 tools/android-import/test_bundle.py "$up/build/host/fwprep"
     (

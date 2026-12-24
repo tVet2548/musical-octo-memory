@@ -58,6 +58,9 @@ func importBundle(src io.Reader, stage, version, build string) error {
 		"var/mobile/Library/SpringBoard/IconState.plist": tar.TypeReg,
 	}
 	seen := map[string]byte{}
+	// Only keep xattrs for regular files that have them; the copy fallback
+	// uses these along with the mode and timestamp from the staged source.
+	fileXattrs := map[string]map[string]string{}
 	var dirs []tar.Header
 	counted := &bundleCounter{Reader: dec}
 	reader := tar.NewReader(counted)
@@ -90,7 +93,6 @@ func importBundle(src io.Reader, stage, version, build string) error {
 		if kind == tar.TypeGNUSparse {
 			kind = tar.TypeReg
 		}
-		seen[name] = kind
 		if want, ok := required[name]; ok && kind != want {
 			return fmt.Errorf("invalid type for %q", name)
 		}
@@ -105,6 +107,7 @@ func importBundle(src io.Reader, stage, version, build string) error {
 		default:
 			return fmt.Errorf("unsupported bundle entry %q (type %d)", name, kind)
 		}
+		seen[name] = kind
 		var payload io.Reader = reader
 		if name == bundleSystemVersion {
 			data, e := io.ReadAll(io.LimitReader(reader, 1<<20))
@@ -127,11 +130,13 @@ func importBundle(src io.Reader, stage, version, build string) error {
 			}
 		} else {
 			h.Name, h.Typeflag = name, kind
-			if err := writeBundleEntry(dst, h, payload); err != nil {
+			if err := writeBundleEntry(dst, h, payload, fileXattrs[h.Linkname]); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 			if kind == tar.TypeDir {
 				dirs = append(dirs, *h)
+			} else if kind == tar.TypeReg && len(h.Xattrs) != 0 {
+				fileXattrs[name] = h.Xattrs
 			}
 		}
 	}
@@ -205,7 +210,7 @@ func bundlePath(raw string) (string, error) {
 	return name, nil
 }
 
-func writeBundleEntry(dst *os.Root, h *tar.Header, r io.Reader) error {
+func writeBundleEntry(dst *os.Root, h *tar.Header, r io.Reader, targetXattrs map[string]string) error {
 	name := h.Name
 	// os.Root confines all ordinary operations. Also forbid traversing any
 	// archive-created symlink, even one pointing to another staged directory.
@@ -234,10 +239,29 @@ func writeBundleEntry(dst *os.Root, h *tar.Header, r io.Reader) error {
 			return err
 		}
 	case tar.TypeLink:
-		if err := dst.Link(h.Linkname, name); err != nil {
+		err := dst.Link(h.Linkname, name)
+		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EOPNOTSUPP) {
+			return err // if linked, the target already holds the inode metadata
+		}
+		// Android may deny hard links even inside the app's own files.
+		// Fall back to a sparse copy of the previously verified regular file.
+		info, err := dst.Lstat(h.Linkname)
+		if err != nil {
 			return err
 		}
-		return nil // target already holds the inode metadata
+		if !info.Mode().IsRegular() {
+			return errors.New("hard link target is not a regular file")
+		}
+		source, err := dst.Open(h.Linkname)
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		copyHeader := &tar.Header{
+			Name: name, Typeflag: tar.TypeReg, Mode: int64(info.Mode().Perm()),
+			Size: info.Size(), ModTime: info.ModTime(), Xattrs: targetXattrs,
+		}
+		return writeBundleEntry(dst, copyHeader, source, nil)
 	case tar.TypeReg:
 		f, err := dst.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {

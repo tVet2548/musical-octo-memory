@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the shipped fwprep command with archives produced by the real packer."""
+import errno
 import io
 import os
 from pathlib import Path
@@ -61,6 +62,33 @@ def main():
         restored = dst / "private/var/test.img"
         assert restored.read_bytes() == disk.read_bytes()
         assert restored.stat().st_blocks * 512 < restored.stat().st_size
+
+        # Reproduce Android denying linkat() without changing the app's permissions.
+        denied_stage = work / "denied-stage"
+        denied_stage.mkdir()
+        trace = work / "linkat.log"
+        subprocess.run(
+            ["strace", "-f", "-e", "trace=linkat", "-e", "inject=linkat:error=EACCES",
+             "-o", trace, *args, "-stage", denied_stage],
+            input=archive, check=True,
+        )
+        assert "EACCES (Permission denied) (INJECTED)" in trace.read_text()
+        denied_dst = denied_stage / "rootfs"
+        # GNU tar may choose either directory entry as the link target.
+        original, alias = (denied_dst / "sbin" / name for name in ("launchd", "launchd-link"))
+        assert not original.samefile(alias)
+        for entry in (original, alias):
+            assert entry.read_bytes() == b"fixture"
+            assert entry.stat().st_mode & 0o777 == 0o751
+            assert entry.stat().st_mtime_ns == (dst / "sbin/launchd").stat().st_mtime_ns
+            assert os.getxattr(entry, "user.idroid.mode") == b"\xff\x00\x22"
+        refused_stage = work / "no-space-stage"
+        refused_stage.mkdir()
+        refused = subprocess.run(
+            ["strace", "-f", "-e", "trace=linkat", "-e", "inject=linkat:error=ENOSPC",
+             *args, "-stage", refused_stage], input=archive, capture_output=True,
+        )
+        assert refused.returncode != 0 and os.strerror(errno.ENOSPC).encode() in refused.stdout
 
         def rejected(data, message, command=args):
             outcome = subprocess.run(command, input=data, capture_output=True)
